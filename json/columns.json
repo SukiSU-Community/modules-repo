@@ -144,6 +144,7 @@
               "note": "写一个开机模块，把 BL 相关属性改成「已锁定」，并自动关 USB 调试。",
               "command": "mkdir -p /data/adb/modules/hide_aux\ncat > /data/adb/modules/hide_aux/module.prop <<'EOF'\nid=hide_aux\nname=辅助隐藏（BL 属性 + ADB 自动关）\nversion=v1.0\nversionCode=1\nauthor=SukiSU 模块商店\ndescription=开机伪造 BL 属性并自动关闭 USB 调试\nEOF\ncat > /data/adb/modules/hide_aux/system.prop <<'EOF'\nro.boot.flash.locked=1\nro.boot.verifiedbootstate=green\nro.secureboot.lockstate=locked\nro.boot.vbmeta.device_state=locked\nEOF\ncat > /data/adb/modules/hide_aux/service.sh <<'EOF'\n#!/system/bin/sh\nuntil [ \"$(getprop sys.boot_completed)\" = \"1\" ]; do sleep 2; done\nsettings put global adb_enabled 0\nsetprop persist.sys.usb.config none\nEOF\nchmod 755 /data/adb/modules/hide_aux/service.sh\necho \"hide_aux module written\"",
               "confirm": "会在 /data/adb/modules/hide_aux 写一个模块（system.prop + service.sh），重启后生效。它会把 BL 状态伪造成已锁定，并让每次开机自动关闭 USB 调试。确认写入？",
+              "rollbackModuleId": "hide_aux",
               "source": {
                 "kind": "askUser",
                 "repo": "",
@@ -321,7 +322,7 @@
               "note": "验收三项完整性：基础、设备、强完整性。任一红项需优先排查，通常为指纹过旧或 keybox 失效；密钥有效期约至 2033 年，但设备指纹与补丁日期会更早过期。点击下方链接可按章节排查。",
               "link": "https://mingzun09.github.io/Chunqiu-Detector-Problem-solution/",
               "linkLabel": "查看问题解答",
-              "checkId": "keybox-valid",
+              "checkId": "integrity-level",
               "source": {
                 "kind": "askUser",
                 "repo": "",
@@ -399,19 +400,20 @@
             {
               "id": "run-check",
               "title": "跑一遍春秋",
-              "kind": "verify",
+              "kind": "askUser",
               "optional": false,
-              "note": "运行春秋检测，确认当前环境状态。全部通过说明可覆盖多数 App；出现红项即为本次需修复项。点击「进入 AI 助手」并上传截图可按红项获取方案；截图排障仅支持春秋。",
-              "link": "sukisu://ai",
-              "checkId": "root-manager",
+              "note": "运行春秋检测，确认当前环境状态。全部通过说明可覆盖多数 App；出现红项即为本次需修复项。可在 AI 助手里上传截图，按红项获取方案；截图排障仅支持春秋。",
               "source": {
                 "kind": "askUser",
                 "repo": "",
                 "assetPattern": "",
                 "pinnedVersion": "",
                 "sha256": "",
-                "moduleId": ""
-              }
+                "moduleId": "",
+                "packageName": "com.chunqiunativecheck"
+              },
+              "link": "sukisu://ai",
+              "linkLabel": "进入 AI 助手"
             }
           ],
           "verifyHints": [
