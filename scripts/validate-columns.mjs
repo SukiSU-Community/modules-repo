@@ -34,9 +34,10 @@
  *     可交给 ksud；installModule 的资产必须是 .zip（assetPattern，或 direct 的 url），
  *     installApp 反过来必须是 .apk，否则要等 ksud 读 module.prop / 系统安装器读包时才炸；
  *   - direct 的 sha256 按原样匹配小写 hex（不再先 toLowerCase），大写 hex 直接拒绝；
- *   - verify 的 checkId 必填且只能取 App 侧 ColumnCheckIds 的九个值之一，且只允许出现在
- *     verify 步骤上；confirm 给了就不能是空串（空串等于没确认）；
- *   - step.link 只允许 https 或精确的 sukisu://ai，且 sukisu://ai 只能出现在 verify 步骤；
+ *   - verify 的 checkId 必填且只能取 App 侧 ColumnCheckIds.SUPPORTED 的十七个值之一，
+ *     且只允许出现在 verify 步骤上；confirm 给了就不能是空串（空串等于没确认）；
+ *   - step.link 只允许 https 或精确的 sukisu://ai，且 sukisu://ai 只能出现在
+ *     verify / askUser 步骤；
  *   - note 首句（按「。」切分）不超过 40 字、总长不超过 200 字（列表里直接展示给用户）。
  *
  * 用法：node scripts/validate-columns.mjs [文件路径]
@@ -91,20 +92,30 @@ export const MODULE_SOURCE_KINDS = ['upstream', 'updateJson', 'direct'];
 export const READONLY_SYSTEM_PREFIXES = ['/system', '/system_ext', '/vendor', '/product', '/odm', '/boot', '/init'];
 
 /**
- * verify 步骤可选的自动检查项，与 App 侧 ColumnExecution.kt 的 ColumnCheckIds 一一对应。
+ * verify 步骤可选的自动检查项，与 App 侧 ColumnExecution.kt 的 ColumnCheckIds.SUPPORTED
+ * 一一对应（ALL + teesimulator / tricky-store / hybrid-mount / pathmask / mount-hide /
+ * integrity-level，每一项在执行器里都有实际分支）。
  * 两端必须同时改：这里多一个 App 不认识，App 那边就会忽略；少一个则专栏写的手写检查
  * 会在执行器里变成死字段。
  */
 export const CHECK_IDS = [
   'root-manager',
   'zygisk-next',
-  'denylist-policy',
+  'lsposed',
+  'hma-oss',
   'hma-config',
-  'target-list',
+  'denylist-policy',
+  'key-inject',
+  'pif',
   'keybox-valid',
+  'target-list',
+  'adb-disabled',
+  'teesimulator',
+  'tricky-store',
   'hybrid-mount',
   'pathmask',
-  'adb-disabled',
+  'mount-hide',
+  'integrity-level',
 ];
 
 /** GitHub 的 owner/repo 形状（与 build-index.mjs 的 normalizeRepoUrl 同一套规则）。 */
@@ -114,6 +125,9 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** keybox 校验值只收小写，避免「同一个值两种写法」导致比对时永远对不上。 */
 const KEYBOX_SHA256_RE = /^[0-9a-f]{64}$/;
 const CHECK_ID_SET = new Set(CHECK_IDS);
+
+/** 允许挂 sukisu://ai 的步骤类型（见 link 校验那段注释）。 */
+const AI_LINK_KINDS = new Set(['verify', 'askUser']);
 
 /**
  * 危险命令黑名单。下发的 command 等于在用户设备上跑一次 root shell，下面这几类
@@ -542,8 +556,14 @@ export function validateColumns(doc) {
                 push(
                   `${sat}.link 必须是 https 地址或 sukisu://ai 站内入口，实际是 ${JSON.stringify(step.link)}`,
                 );
-              } else if (step.link === 'sukisu://ai' && step.kind !== 'verify') {
-                push(`${sat}.link 只有 verify 步骤才能使用 sukisu://ai（打开 AI 助手做检测确认）`);
+              } else if (step.link === 'sukisu://ai' && !AI_LINK_KINDS.has(step.kind)) {
+                // AI 助手是「让用户拿截图来问红项」的入口，App 侧对所有带 link 的步骤都会画这个
+                // 按钮，不区分 kind。真正说得通的场景只有两种：verify（跑完检测去看结论）和
+                // askUser（自己装好检测器、自己跑一遍，再拿截图来问）。其余步骤挂它等于多一个
+                // 与步骤无关的入口，所以仍然拦。
+                push(
+                  `${sat}.link 只有 verify / askUser 步骤才能使用 sukisu://ai（打开 AI 助手排查红项）`,
+                );
               } else if (step.link.length > 512) {
                 push(`${sat}.link 太长（上限 512 字符）`);
               }
@@ -830,9 +850,10 @@ const SELF_TEST_CASES = [
     },
   },
   {
-    label: 'sukisu://ai 用在非 verify 步骤',
-    expect: /只有 verify 步骤才能使用 sukisu:\/\/ai/,
+    label: 'sukisu://ai 用在 verify / askUser 之外的步骤',
+    expect: /只有 verify \/ askUser 步骤才能使用 sukisu:\/\/ai/,
     mutate(doc) {
+      // steps[0] 是 installModule：装模块的步骤挂「进 AI 助手」和它本身没关系。
       doc.columns[0].topics[0].steps[0].link = 'sukisu://ai';
     },
   },
