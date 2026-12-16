@@ -41,8 +41,12 @@
 #   ③ 模型的自由文本进 PR 评论前封条数与单条长度（分流决策里，改这一步时必须保留）。
 # 五种状态（disabled / ok / failed / untrusted / over-budget）由 AI 步逐包写进
 # audit-out/ai-<zip basename>.status，由「分流决策」消费（2026-10-26 契约 §2 定下失效方向）：
-#   disabled / failed  -> **降级放行**：只走静态名单，等级不动，ai_status=degraded，
-#                         PR 正文与回执明写「本次 AI 安全员未参与」—— 不是「AI 看过并同意」；
+#   disabled           -> **降级放行**：模型后端未配置（开关 off / 凭据缺一），只走静态名单，
+#                         等级不动，ai_status=degraded，PR 正文与回执明写「本次 AI 安全员未参与」
+#                         —— 不是「AI 看过并同意」；
+#   failed             -> 拒该包（模型调用失败 / 输入读不到 / 产物写不出去）：这一发没有可采信
+#                         读数，与 untrusted / over-budget 同档，action=block / label=auto-rejected；
+#                         「没跑成」不是「看过了没事」，也不是「后端没配」；
 #   untrusted          -> 拒该包（判据不可采信），action=block / label=auto-rejected；
 #   over-budget        -> 拒该包（没看全），同上；「没看全」不是「看过了没事」；
 #   ok                 -> 参与 raiseLevel 抬级。
@@ -132,24 +136,42 @@ jobs:
           fetch-depth: 0
 
       # 复验缓存 `json/repo-state.json` 决定徽章真伪：它说某模块「仓库已验」，
-      # build-index 就把 repoVerified 投影进 modules.json。自动更新机器人每天重算它，
-      # 但人也能在 PR 里手改——所以这里先堵住「非机器人改 state」这条路。
+      # build-index 就把 repoVerified 投影进 modules.json。复验 / 自动更新两条合法路线
+      # 都是经 Worker 的 GitHub App 身份开 PR（见 scripts/verify-repos.mjs、auto-update.mjs），
+      # 但人也能在 PR 里手改——所以这里先堵住「非白名单账号改 state」这条路。
       # 这不是完整信任根（直接 push main 仍绕过 PR），但它把「开个 PR 就能伪造徽章」
       # 这条最容易走的路关掉了；后续若要更强，得让 audit 对 state 每条声明重新核 GitHub。
-      - name: 只允许自动更新机器人改 repo-state
+      # 白名单与投稿 PR（proof 步）同源：vars.SUBMISSION_PR_ACTORS，默认 App 登录名；
+      # 按空白 / 逗号拆分，忽略大小写。App bot 真实登录名需线上核实（见 04 报告 F1）。
+      - name: 只允许白名单机器人改 repo-state
         if: github.event_name == 'pull_request'
         shell: bash
         env:
           BASE_REF: ${{ github.base_ref }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ALLOW: ${{ vars.SUBMISSION_PR_ACTORS || 'sukisu-module-submissions[bot]' }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
           if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qx 'json/repo-state.json'; then
-            if [ "$PR_AUTHOR" != "github-actions[bot]" ]; then
-              echo "::error::json/repo-state.json 是复验缓存，只能由自动更新机器人（github-actions[bot]）修改；手改会被拒。"
+            if [ -z "${PR_AUTHOR:-}" ]; then
+              echo "::error::读不到这条 PR 的提交人（github.event.pull_request.user.login 为空）—— repo-state 准入判定 fail closed。"
               exit 1
             fi
+            ACTOR_LOW="$(printf '%s' "$PR_AUTHOR" | tr '[:upper:]' '[:lower:]')"
+            HIT=""
+            while IFS= read -r entry; do
+              entry="$(printf '%s' "$entry" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+              [ -n "$entry" ] || continue
+              if [ "$entry" = "$ACTOR_LOW" ]; then HIT="$entry"; break; fi
+            done <<< "$(printf '%s' "${ALLOW:-}" | tr ',' '\n' | tr ' ' '\n')"
+            if [ -z "$HIT" ]; then
+              echo "::error::json/repo-state.json 是复验缓存，只能由白名单账号修改；手改会被拒。"
+              echo "::error::这条 PR 的提交人：${PR_AUTHOR}"
+              echo "::error::白名单（vars.SUBMISSION_PR_ACTORS，默认 sukisu-module-submissions[bot]）：${ALLOW:-<空>}"
+              exit 1
+            fi
+            echo "[state-actor] repo-state 提交人 ${PR_AUTHOR} 命中白名单（${HIT}）。"
           fi
 
       - name: Setup Node
@@ -1061,7 +1083,8 @@ jobs:
           # AI 那一层（Task 6.1）在这一格消费，不在别处：五种状态要在这里产生五种不同的下游后果
           # （契约 §2，2026-10-26 去人工化定案）：
           #   disabled      → **降级放行**：等级不动，只走静态名单，ai_status=degraded，文案「未启用」；
-          #   failed        → **降级放行**：同上，ai_status=degraded，reason 明写「AI 未跑成」；
+          #   failed        → **拒该包**：模型调用失败 / 输入读不到 / 产物写不出去，没有可采信读数，
+          #                   与 untrusted / over-budget 同档，action=block / label=auto-rejected；
           #   ok            → 逐包 raiseLevel 抬级（只升不降），findings 并进 reasons，
           #                   maliceVerdict 是名单 ∪ 的第二个来源（只有 malicious:true 且引用逐字复验过才加拒）；
           #   untrusted     → **拒该包**：action=block / label=auto-rejected，ai_status=rejected，
@@ -1171,8 +1194,10 @@ jobs:
             // 旧写法在这里三发 fail()：failed / untrusted / over-budget 全 exit 1。那是把
             // 「这一发 AI 层没给结论」说成「CI 坏了」—— 投稿者拿到一个红叉，看不到判据，
             // 也看不到「为什么拒」。契约 §2 把它拆成两个方向：
-            //   ① 降级放行（disabled / failed）：只走静态名单，等级不动，记 ai_status=degraded；
-            //   ② 拒该包（untrusted / over-budget）：这一包不许放行，action=block / label=auto-rejected。
+            //   ① 降级放行（disabled）：模型后端未配置，只走静态名单，等级不动，记 ai_status=degraded；
+            //   ② 拒该包（failed / untrusted / over-budget）：这一包没有可采信读数，不许放行，
+            //      action=block / label=auto-rejected。failed 与 disabled 不是一回事：前者是
+            //      「配了但没跑成」，后者是「后端没配」，不许把失败指成未启用。
             // 仍然整步红的只剩「判据自己跑不成」：上面那几道闸（没有报告 / riskLevel 缺或越界 /
             // 状态值不在五态 / 口径对不上）。**那是我们的故障，不是这次投稿的结论。**
             // 下线开关的落点（AI 步写 audit-out/ai.mode）：off = 我们按开关主动下线，与
@@ -1185,22 +1210,22 @@ jobs:
               let a=null; try { a=JSON.parse(fs.readFileSync(`${dir}/ai-${p}.json`,"utf8")); } catch { /* 读不到原因就只报状态 */ }
               return (a && typeof a.reason === "string") ? a.reason.slice(0,200) : "";
             };
-            const degradedPkgs=pkgs.filter((p)=>ai[p]==="disabled"||ai[p]==="failed");
-            const rejectedPkgs=pkgs.filter((p)=>ai[p]==="untrusted"||ai[p]==="over-budget");
+            const degradedPkgs=pkgs.filter((p)=>ai[p]==="disabled");
+            const rejectedPkgs=pkgs.filter((p)=>ai[p]==="untrusted"||ai[p]==="over-budget"||ai[p]==="failed");
             // 四句串各用各的：合并成一句就等于只剩一种下游后果（§0.1）。
             const rejectWhyOf=(p)=>{
               const head=ai[p]==="untrusted"
                 ? "判据不可采信（schema 或逐字引用复验不过，整份不采信）"
-                : "没看全，不是同意";
+                : ai[p]==="failed"
+                  ? "AI 未跑成（模型调用失败 / 输入读不到 / 产物写不出去）—— 没有可采信读数，不是「看过了没事」"
+                  : "没看全，不是同意";
               const r=whyOf(p);
               return `${p}：AI 安全员${head}${r?`（${r}）`:""}`;
             };
             const degradedWhyOf=(p)=>{
-              const head=ai[p]==="failed"
-                ? "AI 未跑成（模型调用失败 / 输入读不到 / 产物写不出去）"
-                : aiOffBySwitch
-                  ? "AI 未启用（已按开关下线：AI_REVIEW_ENABLED 不是 on）"
-                  : "AI 未启用（QCA 四件配置缺一：PAT / agent id / agent version / environment id）";
+              const head=aiOffBySwitch
+                ? "AI 未启用（已按开关下线：AI_REVIEW_ENABLED 不是 on）"
+                : "AI 未启用（QCA 四件配置缺一：PAT / agent id / agent version / environment id）";
               const r=whyOf(p);
               return `${p}：${head}${r?`（${r}）`:""}`;
             };
@@ -1253,7 +1278,6 @@ jobs:
               }));
             }
             const disabledPkgs=pkgs.filter((p)=>ai[p]==="disabled");
-            const failedPkgs=pkgs.filter((p)=>ai[p]==="failed");
             // 键名 T6.2 去掉了旧的 llm 前缀，改成 ai_note（写出处与两处消费点一起改；
             // 只改一半的那一发会让「复核方式」那一句永远拿到空串）。**文案本身一个字没动** ——
             // 五态怎么开火是 6.1 的资产，改坏了要靠 6.1 那 31 条红来发现。
@@ -1262,15 +1286,13 @@ jobs:
               aiNote="AI 安全员这一步没有产物（audit-out 里没有任何 ai-*.status）：本轮只有静态扫描，等级不由 AI 参与";
             } else if (!okPkgs.length) {
               // 全非 ok 有两条方向不同的路，文案不许合并（契约 §2 表 + §3.5）：
-              //   degraded（disabled / failed）⇒ 降级放行，但必须明写「AI 未参与」；
-              //   rejected（untrusted / over-budget）⇒ 这一发压根没成立，明写「判据不成立」。
+              //   degraded（disabled）⇒ 后端未配置，降级放行，但必须明写「AI 未参与」；
+              //   rejected（failed / untrusted / over-budget）⇒ 这一发压根没成立，明写「判据不成立」。
               // failed 与 disabled 也必须分开：前者是「配了但没跑成」，说成「未启用」会让运维
               // 去查凭据而不是查模型 —— 那是把一次调用失败指错到另一个配置项上。
               aiNote = rejectedPkgs.length
                 ? "本次 AI 安全员未参与（判据不成立）：只过了静态恶意名单"
-                : failedPkgs.length
-                  ? "本次 AI 安全员未参与（AI 未跑成）：只过了静态恶意名单"
-                  : `AI 安全员未启用（${aiOffBySwitch
+                : `AI 安全员未启用（${aiOffBySwitch
                       ? "已按开关下线：AI_REVIEW_ENABLED 不是 on"
                       : "QCA 四件配置缺一：PAT / agent id / agent version / environment id"}）：本轮只有静态扫描，等级不由 AI 参与`;
             } else {
@@ -1287,7 +1309,6 @@ jobs:
                   : "AI 安全员已复核（每条引用都逐字复验过送出去的那一份原文）：同意静态结论，等级未抬；AI 只能加严、无权放行";
               // 混合形态不可能由脚本产生，但也不许被写成「AI 同意」—— 按「有 N 包没有 AI 意见」呈现。
               if (disabledPkgs.length) aiNote+=`；另有 ${disabledPkgs.length} 包没有 AI 意见（未启用）`;
-              if (failedPkgs.length) aiNote+=`；另有 ${failedPkgs.length} 包 AI 未跑成（降级放行，只过静态名单）`;
               if (rejectedPkgs.length) aiNote+=`；另有 ${rejectedPkgs.length} 包 AI 判据不成立（该包按拒处理）`;
             }
             // ai_status 是契约 §2 / §3.5 要求写出的那一格，供回执与 PR 正文明写
@@ -1321,9 +1342,12 @@ jobs:
             const rrHit=RR_CANDS.find((c)=>fs.existsSync(c));
             if (!rrHit) fail(`读不到上架拦截名单的判据实现（已尝试：${RR_CANDS.join(", ")}）：`
               + "拿不到 classifyMalice/decide 就不许定级，更不许「退化成按等级判」");
-            const { classifyMalice, decide } = await import(pathToFileURL(path.resolve(rrHit)).href);
+            const { classifyMalice, decide, COVERAGE_BLOCKING_RULE_IDS } = await import(pathToFileURL(path.resolve(rrHit)).href);
             if (typeof classifyMalice !== "function" || typeof decide !== "function") {
               fail(`${rrHit} 没同时导出 classifyMalice 与 decide：名单与处置不在我们 import 的那一份里`);
+            }
+            if (!Array.isArray(COVERAGE_BLOCKING_RULE_IDS)) {
+              fail(`${rrHit} 没有导出 COVERAGE_BLOCKING_RULE_IDS：「读不到内容」的缺口拦截信号接不上，不许定级`);
             }
             // 逐包判名单，取严在 YAML 这一层聚合（与 risk 取最严、changeTypeOf 同一层、同一口径）。
             // 两道 fail-closed，方向与本步其余闸一致（红 = 不放行，不是「按名单外处理」）：
@@ -1372,11 +1396,19 @@ jobs:
             // fix8-E（撤销过执行类发现 ⇒ 机器不替它作证）在新轴上照旧生效：判据住在 decide() 的第三参里，
             // 这里只按 scan.mjs 同一个口径把 revokedBundledRefs 汇成输入；多包汇总次数 ⇒ 只会更严不会更松。
             const revoked=reports.flatMap((x)=>(Array.isArray(x.r.revokedBundledRefs)?x.r.revokedBundledRefs:[]));
+            // F-06：「读不到内容」的缺口编码（加密 / 不支持压缩方式 / 解压失败）进 blockingGaps 参与拦截；
+            // 128KB 行级截断、元数据缺失等已知上限标注不进这一格（由 COVERAGE_BLOCKING_RULE_IDS 白名单收窄）。
+            // 与 scan.mjs 单包路径同一口径：从静态 findings[].ruleId 筛白名单内的编码，去重后上报。
+            const blockingGapSet=new Set(COVERAGE_BLOCKING_RULE_IDS);
+            const blockingGaps=[...new Set(reports.flatMap((x)=>
+              (Array.isArray(x.r.findings)?x.r.findings:[]).map((f)=>f&&f.ruleId)
+            ).filter((c)=>typeof c==="string"&&blockingGapSet.has(c))))];
             const coverage={ revokedCount:revoked.length,
               revokedEntries:[...new Set(revoked.map((e)=>e&&e.resolvedEntry).filter((s)=>typeof s==="string"&&s))],
               // 覆盖缺口只进文案（2026-11-19，fix9）：读数早在各自报告的 annotation.coverageGaps 里，这一发让
               // 「逐包汇总之后」的结论文案也不许把它吞掉；判决仍只由名单 ∪ AI 恶意结论定（§3.2 ③）。
-              coverageGaps:[...new Set(reports.flatMap((x)=>(x.r.annotation&&Array.isArray(x.r.annotation.coverageGaps))?x.r.annotation.coverageGaps:[]))] };
+              coverageGaps:[...new Set(reports.flatMap((x)=>(x.r.annotation&&Array.isArray(x.r.annotation.coverageGaps))?x.r.annotation.coverageGaps:[]))],
+              blockingGaps };
             const d=decide(risk,changeType,coverage,malice);
             // 命中名单却给出非 block ⇒ 「取严」这一格在被改宽。红，不猜。
             if (malice.malicious && d.action!=="block") {
@@ -2378,7 +2410,12 @@ jobs:
           # repo variable 不会自动变成环境变量，得显式传 —— 否则 README 里写的
           # 「其它镜像放进 CDN_PURGE_URLS」是一条配了也不生效的死配置。
           CDN_PURGE_URLS: ${{ vars.CDN_PURGE_URLS }}
+          FORCE_PREFIX: ${{ vars.MODULE_REPO_PREFIX || '' }}
         run: |
           set -euo pipefail
-          node scripts/purge-cdn.mjs
+          # 与重推导步同一套布局探测：根布局 / contrib/repo 两种形态都认，不硬编脚本目录。
+          PREFIX="$FORCE_PREFIX"
+          if [ -z "$PREFIX" ] && [ -d contrib/repo/pending ]; then PREFIX="contrib/repo"; fi
+          SCRIPTS_DIR="${PREFIX:+$PREFIX/}scripts"
+          node "$SCRIPTS_DIR/purge-cdn.mjs"
 

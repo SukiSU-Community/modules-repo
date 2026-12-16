@@ -820,8 +820,10 @@ node scripts/validate-index.mjs path/to.json   # 校验指定文件
 `id/name/author/description` 齐全且非空、`verified` 为布尔、
 每个版本 `version/versionCode/zipUrl/size/time/sha256` 齐全且 `zipUrl` 非空、
 `id` 与 `versionCode` 不重复、`sha256` 合法、`zipUrl` 为 http(s)；
-可选字段 `repoUrl` / `repoDigest` / `repoCoversLatest` 与作者主页两格
-（`authorCoolapkUrl` / `authorGithubUrl`）出现时必须是归一化后的形状。
+模块级可选字段：`repoUrl`（连同其结论 `repoVerified` / `repoCheckedAt` / `repoLicense` 与派生键
+`repoCoversLatest`）、`updateJson`，以及作者主页两格（`authorCoolapkUrl` / `authorGithubUrl`）；
+版本级可选字段：`repoTag` / `repoDigest` / `auto` / `autoVia`。这些键出现时必须是归一化后的形状
+（`repoDigest` 必须与该版本 `sha256` 是同一个包）。
 退出码 0 通过，1 失败。建议接在 CI 和 pre-commit 上。
 
 ### 校验专栏

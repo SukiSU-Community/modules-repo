@@ -162,13 +162,14 @@ export function resolveDownloadUrl(raw, opts = {}) {
     const owner = (opts.owner || process.env.GITHUB_OWNER || '').trim();
     const repo = (opts.repo || process.env.GITHUB_REPO || '').trim();
     if (owner && repo) {
-      return {
-        url: `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${asset
-          .split('/')
-          .map(encodeURIComponent)
-          .join('/')}`,
-        source: 'releaseTag+assetName',
-      };
+      const url = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${asset
+        .split('/')
+        .map(encodeURIComponent)
+        .join('/')}`;
+      // 拼出的地址与直链走同一套校验（assetName / sha 文件名 / release tag 路径），不在这条分支上另开口径。
+      const checked = assertDownloadUrl(url, raw);
+      if (!checked.ok) return { url: '', source: 'releaseTag+assetName', error: checked.error };
+      return { url: checked.url, source: 'releaseTag+assetName' };
     }
     return { url: '', source: 'releaseTag+assetName', error: '缺少 owner/repo，无法拼 Release 直链' };
   }
@@ -185,10 +186,21 @@ export function resolveDownloadUrl(raw, opts = {}) {
  */
 export async function downloadToBuffer(url, opts = {}) {
   const timeout = opts.timeoutMs ?? FETCH_TIMEOUT_MS;
+  const raw = opts.raw || {};
   let next = String(url);
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const checked = assertDownloadUrl(next, {});
+    let hopHost;
+    try {
+      hopHost = new URL(next).hostname.toLowerCase();
+    } catch {
+      throw new Error(`下载地址不是合法 URL：${String(next).slice(0, 120)}`);
+    }
+    // 主机/协议/凭据每跳都重验；asset/sha/tag 绑定只在 github.com 路径上复核。
+    // GitHub 302 到 objects / release-assets 后的签名直链，路径尾巴不再是 assetName / <sha>.zip
+    // （见测试「302 到 release-assets…」），在 CDN 跳上复核文件名会误杀合法跳转；
+    // 「扫的包＝合的包」由 main() 对实下载字节做的 sha256 比对兜底。
+    const checked = assertDownloadUrl(next, hopHost === 'github.com' ? raw : {});
     if (!checked.ok) throw new Error(`下载地址不合法：${checked.error}`);
 
     const ac = typeof AbortController === 'function' ? new AbortController() : null;
@@ -216,7 +228,8 @@ export async function downloadToBuffer(url, opts = {}) {
     if (Number.isFinite(len) && len > MAX_DOWNLOAD_BYTES) {
       throw new Error(`zip 过大：${len} 字节 > 上限 ${MAX_DOWNLOAD_BYTES}`);
     }
-    const buf = new Uint8Array(await res.arrayBuffer());
+    // 流式分块累计，超过上限立即中止读取，不等整份响应进内存。
+    const buf = await consumeBody(res, MAX_DOWNLOAD_BYTES);
     if (buf.byteLength > MAX_DOWNLOAD_BYTES) {
       throw new Error(`zip 过大：${buf.byteLength} 字节 > 上限 ${MAX_DOWNLOAD_BYTES}`);
     }
@@ -225,8 +238,67 @@ export async function downloadToBuffer(url, opts = {}) {
   throw new Error(`重定向次数超过上限 ${MAX_REDIRECTS}，停止跟随`);
 }
 
+/** 分块消费响应体；累计字节超过 limit 时取消读取并抛错。 */
+async function consumeBody(res, limit) {
+  const reader = res.body && typeof res.body.getReader === 'function' ? res.body.getReader() : null;
+  if (!reader) {
+    const whole = new Uint8Array(await res.arrayBuffer());
+    if (whole.byteLength > limit) throw new Error(`zip 过大：${whole.byteLength} 字节 > 上限 ${limit}`);
+    return whole;
+  }
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > limit) {
+      try { await reader.cancel(); } catch { /* 尽力取消 */ }
+      throw new Error(`zip 过大：累计 ${total} 字节 > 上限 ${limit}`);
+    }
+    chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
 export function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+// 合法归档的起始魔数：普通归档本地头 / 空归档 EOCD / 跨段归档。
+const ZIP_MAGICS = [
+  [0x50, 0x4b, 0x03, 0x04],
+  [0x50, 0x4b, 0x05, 0x06],
+  [0x50, 0x4b, 0x07, 0x08],
+];
+
+/** 最小归档形态判定：不只看前两字节，补齐 4 字节魔数。 */
+export function looksLikeZip(bytes) {
+  return ZIP_MAGICS.some((m) => bytes.byteLength >= m.length && m.every((b, i) => bytes[i] === b));
+}
+
+/**
+ * 对一份已取得的字节做完整性复核：空 / 魔数 / 声明大小 / 声明摘要。
+ * 远端来源缺合法摘要时拒（无摘要不送审）；本地自测文件不受此约束。
+ */
+function verifyAcquired(buf, rec, sourceUrl) {
+  if (buf.byteLength === 0) throw new Error('下载的 zip 为空');
+  if (!looksLikeZip(buf)) throw new Error('下载内容不是 zip（缺少合法 PK 文件头）');
+  const declaredSize = Number(rec.declaredSize) || 0;
+  if (declaredSize > 0 && buf.byteLength !== declaredSize) {
+    throw new Error(`大小不匹配：元数据声明 ${declaredSize} 字节，实际 ${buf.byteLength} 字节`);
+  }
+  if (rec.declaredSha256 && SHA256_RE.test(rec.declaredSha256)) {
+    const actual = sha256Hex(buf);
+    if (actual !== rec.declaredSha256.toLowerCase()) {
+      throw new Error(`sha256 不匹配：元数据声明 ${rec.declaredSha256}，实际 ${actual}`);
+    }
+  } else if (/^https?:\/\//i.test(sourceUrl || '')) {
+    throw new Error(
+      `远端来源缺少合法的 sha256 声明（收到「${String(rec.declaredSha256 || '').slice(0, 72) || '(空)'}」），无摘要不送审`,
+    );
+  }
 }
 
 /** 本地文件 -> 缓冲（端到端自测时用本地假 zip，也方便离线跑）。 */
@@ -332,49 +404,44 @@ export async function main(argv = process.argv.slice(2)) {
         error: null,
       };
 
-      try {
-        if (!fs.existsSync(target) || force) {
-          const r = resolveDownloadUrl(raw, { owner: opts.owner, repo: opts.repo, allowLocal: opts.allowLocal });
-          rec.zipUrl = r.url;
-          if (!r.url) throw new Error(r.error || '无法解析下载地址');
-
-          let buf;
-          if (/^https?:\/\//i.test(r.url)) {
-            buf = await downloadToBuffer(r.url);
-          } else if (/^file:\/\//i.test(r.url)) {
-            buf = readLocalFile(fileURLToPath(r.url));
-          } else if (fs.existsSync(path.resolve(r.url))) {
-            // 本地相对/绝对路径：离线自测用
-            buf = readLocalFile(path.resolve(r.url));
-          } else {
-            throw new Error(`不支持的下载地址：${r.url}`);
-          }
-
-          if (buf.byteLength === 0) throw new Error('下载的 zip 为空');
-          // 最小完整性检查：zip 以 PK\x03\x04（或空归档 PK\x05\x06）开头
-          if (!(buf[0] === 0x50 && buf[1] === 0x4b)) {
-            throw new Error('下载内容不是 zip（缺少 PK 文件头）');
-          }
-          if (rec.declaredSha256 && SHA256_RE.test(rec.declaredSha256)) {
-            const actual = sha256Hex(buf);
-            if (actual !== rec.declaredSha256.toLowerCase()) {
-              throw new Error(`sha256 不匹配：元数据声明 ${rec.declaredSha256}，实际 ${actual}`);
-            }
-          } else if (/^https?:\/\//i.test(r.url)) {
-            // 远端来源必须有可校验的摘要。没有声明值，就没有任何办法证明「扫过的那个包」
-            // 与「合进索引的那个包」是同一个；离线自测的本地文件不受此约束（字节就在手上）。
-            throw new Error(
-              `远端来源缺少合法的 sha256 声明（收到「${String(rec.declaredSha256 || '').slice(0, 72) || '(空)'}」），无摘要不送审`
-            );
-          }
-          fs.writeFileSync(target, buf);
-          rec.sha256 = sha256Hex(buf);
-          rec.size = buf.byteLength;
+      const acquireBytes = async () => {
+        const r = resolveDownloadUrl(raw, { owner: opts.owner, repo: opts.repo, allowLocal: opts.allowLocal });
+        if (!r.url) throw new Error(r.error || '无法解析下载地址');
+        let buf;
+        if (/^https?:\/\//i.test(r.url)) {
+          buf = await downloadToBuffer(r.url, { raw });
+        } else if (/^file:\/\//i.test(r.url)) {
+          buf = readLocalFile(fileURLToPath(r.url));
+        } else if (fs.existsSync(path.resolve(r.url))) {
+          // 本地相对/绝对路径：离线自测用
+          buf = readLocalFile(path.resolve(r.url));
         } else {
-          const buf = readLocalFile(target);
-          rec.sha256 = sha256Hex(buf);
-          rec.size = buf.byteLength;
+          throw new Error(`不支持的下载地址：${r.url}`);
         }
+        return { r, buf };
+      };
+
+      try {
+        let acquired;
+        if (!fs.existsSync(target) || force) {
+          acquired = await acquireBytes();
+        } else {
+          // 缓存复用：旧文件必须通过与本次声明一致的复核（魔数 / 大小 / 摘要）。
+          // 对不上就作废重下，不许把残留包当成本次送审包。
+          const cached = readLocalFile(target);
+          try {
+            verifyAcquired(cached, rec, rec.zipUrl);
+            acquired = { r: { url: rec.zipUrl }, buf: cached };
+          } catch (cacheErr) {
+            fs.rmSync(target, { force: true });
+            acquired = await acquireBytes();
+          }
+        }
+        verifyAcquired(acquired.buf, rec, acquired.r.url);
+        fs.writeFileSync(target, acquired.buf);
+        rec.zipUrl = acquired.r.url;
+        rec.sha256 = sha256Hex(acquired.buf);
+        rec.size = acquired.buf.byteLength;
         rec.zip = target;
         ok += 1;
         console.log(`[fetch-pending-zip] ✓ ${id} ${vc} -> ${target}（${rec.size} 字节）`);

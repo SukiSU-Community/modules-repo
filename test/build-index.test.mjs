@@ -616,6 +616,71 @@ test('P3 main：被挡下的 pending 不被 --consume 删除，正常消费的�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('F4 main：未批准的历史残留 pending 不被 --consume 静默删除', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'consume-residual-'));
+  const pendingDir = path.join(dir, 'pending');
+  const indexFile = path.join(dir, 'json', 'modules.json');
+  fs.mkdirSync(path.join(pendingDir, 'leftover_mod'), { recursive: true });
+  fs.mkdirSync(path.dirname(indexFile), { recursive: true });
+  fs.writeFileSync(indexFile, `${JSON.stringify(emptyIndex, null, 2)}\n`, 'utf8');
+  // 未批准（audit 不是 auto-approved）：历史没批下来的投稿，现场必须留着。
+  const leftover = entry({ id: 'leftover_mod', approved: false });
+  fs.writeFileSync(
+    path.join(pendingDir, 'leftover_mod', '100.json'),
+    JSON.stringify(leftover),
+    'utf8',
+  );
+
+  const rc = main(['--pending', pendingDir, '--index', indexFile, '--consume']);
+  assert.equal(rc, 0, '无冲突 / 非法条目，退出码 0');
+  assert.ok(
+    fs.existsSync(path.join(pendingDir, 'leftover_mod', '100.json')),
+    '未批准残留文件必须保留，不得静默删除',
+  );
+  const idx = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+  assert.deepEqual(idx.modules.map((m) => m.id), [], '未批准条目不得进索引');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('F5 main：同一文件混合 blocked + 已批准 → 已批准消费、blocked 保留（条目级）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'consume-mixed-'));
+  const pendingDir = path.join(dir, 'pending');
+  const indexFile = path.join(dir, 'json', 'modules.json');
+  const dispFile = path.join(dir, 'json', 'dispositions.json');
+  fs.mkdirSync(pendingDir, { recursive: true });
+  fs.mkdirSync(path.dirname(indexFile), { recursive: true });
+  fs.writeFileSync(indexFile, `${JSON.stringify(emptyIndex, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(
+    dispFile,
+    JSON.stringify({ schema: 'sukisu-dispositions-v1', dispositions: [{ kind: 'revoke', id: 'blocked_mod', reason: 'test-probe', by: 'gh:x@1', at: '2026-10-11T00:00:00Z' }] }),
+    'utf8',
+  );
+  const blockedEntry = entry({ id: 'blocked_mod', versions: [{ version: 'v1', versionCode: 100, zipUrl: 'https://e/b.zip', size: 1, time: 1, sha256: sha(2) }] });
+  const okEntry = entry({ id: 'ok_mod', versions: [{ version: 'v1', versionCode: 100, zipUrl: 'https://e/ok.zip', size: 1, time: 1, sha256: sha(9) }] });
+  // 同一份 pending 文件里混着两条（数组形状）。
+  fs.writeFileSync(
+    path.join(pendingDir, 'mixed.json'),
+    JSON.stringify([blockedEntry, okEntry]),
+    'utf8',
+  );
+
+  const rc = main(['--pending', pendingDir, '--index', indexFile, '--dispositions', dispFile, '--consume']);
+  assert.equal(rc, 0, '台账命中不是冲突，退出码 0');
+
+  // 已批准的 ok_mod 被消费；blocked_mod 留着，文件按数组形状回写、只留被挡那条。
+  const keptRaw = JSON.parse(fs.readFileSync(path.join(pendingDir, 'mixed.json'), 'utf8'));
+  assert.ok(Array.isArray(keptRaw), '回写保持数组形状');
+  assert.deepEqual(keptRaw.map((e) => e.id), ['blocked_mod']);
+  const idx = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+  assert.deepEqual(idx.modules.map((m) => m.id), ['ok_mod']);
+
+  // 幂等：再跑一次，结果不变（blocked 不会反复触发重建）。
+  const rc2 = main(['--pending', pendingDir, '--index', indexFile, '--dispositions', dispFile, '--consume']);
+  assert.equal(rc2, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pendingDir, 'mixed.json'), 'utf8')).map((e) => e.id), ['blocked_mod']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('P3 main：台账读不懂 → 退出 3 且**不写索引**（不能当空台账把下架全抹掉）', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-bad-'));
   const indexFile = path.join(dir, 'json', 'modules.json');

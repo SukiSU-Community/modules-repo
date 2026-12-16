@@ -76,7 +76,7 @@ test('checkAutoPrFiles：路径、id、versionCode、大小与数量都查', () 
     [[{ path: 'pending/demo/5.json', content: pending('demo', 6) }], /versionCode 与路径不一致/],
     [[{ path: 'pending/demo/5.json', content: 'not json' }], /不是合法 JSON/],
     [[{ path: AUTO_PR_STATE_PATH, content: '[]' }], /JSON 对象/],
-    [[{ path: 'pending/demo/0.json', content: pending('demo', 0) }], /不允许的路径/],
+    [[{ path: 'pending/demo/05.json', content: pending('demo', 5) }], /不允许的路径/],
     [Array.from({ length: 22 }, (_, i) => ({ path: `pending/m${i}/1.json`, content: pending(`m${i}`, 1) })), /超过 21 个上限/],
     [[{ path: 'pending/demo/5.json', content: 'x'.repeat(512 * 1024 + 1) }], /超过 524288 字节上限/],
   ];

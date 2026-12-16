@@ -813,8 +813,9 @@ export function collectPendingFiles(dir) {
 /**
  * 解析 argv。
  *   --dry-run              只打印会发生什么，不写文件
- *   --consume              成功后删除已处理的 pending 条目；存在冲突或非法条目时自动跳过删除，
- *                          绝不在现场还有人看得懂之前把 pending 清掉（见 main() 里的删除块注释）
+ *   --consume              成功后删除已批准、已消费的 pending 条目；台账挡下与未批准残留
+ *                          保留现场；存在冲突或非法条目时自动跳过删除，绝不在现场还有人
+ *                          看得懂之前把 pending 清掉（见 main() 里的删除块注释）
  *   --pending <dir>        指定 pending 目录（默认 <repo>/pending）
  *   --index <file>         指定索引文件（默认 <repo>/json/modules.json）
  *   --dispositions <file>  指定处置台账（默认 <repo>/json/dispositions.json；不存在=空台账）
@@ -910,24 +911,50 @@ export function main(argv = process.argv.slice(2)) {
             `pending 文件全部保留，请人工处理后再重跑`,
         );
       } else {
+        // 按条目分类，一条一条定去留（F5：混合条目不再整文件牵连）：
+        //   * 台账挡下（blocked）→ 保留；
+        //   * 未批准（skipped，历史残留）→ 保留现场，不静默删（F4）；
+        //   * 已批准且未被挡 → 消费（删除）。
+        //
         // 被台账挡下的条目**不删**。两个理由：
         //   1) 删了就等于把「为什么这条没进索引」的现场销毁 —— 台账可以事后被改，
         //      而 pending 一旦没了就无从复核；
         //   2) 重推导（verify-index-pr）比的是「base 索引 + 被消费的已批准条目」，
         //      悄悄多删一批文件会让 base 的起算点漂移，判据随之失去意义。
-        // 留着它也不会自我堵死：过滤是 (pending, 台账) 的函数，同一批条目每次都被同样挡下，
-        // 索引不再变化，因此不会反复触发重建。
+        // 未批准的残留同样不删：那是一次没获批的投稿，删了等于把现场销毁；下游 attest
+        // 也会拦「未批准条目被消费进索引」，进不了 main。留着不会自我堵死：过滤是
+        // (pending, 台账, 批准状态) 的函数，同一批条目每次都被同样留下，索引不再变化。
         const blockedRaw = new Set(blocked.filter((b) => b.raw).map((b) => b.raw));
         let kept = 0;
+        let consumedEntries = 0;
         for (const item of files) {
-          if (item.entries.some((e) => blockedRaw.has(e))) {
-            kept += 1;
+          const keptEntries = [];
+          let consumedCount = 0;
+          for (const e of item.entries) {
+            if (blockedRaw.has(e) || !isApproved(e)) {
+              keptEntries.push(e);
+            } else {
+              consumedCount += 1;
+            }
+          }
+          if (keptEntries.length === 0) {
+            fs.rmSync(item.file);
+            consumedEntries += consumedCount;
             continue;
           }
-          fs.rmSync(item.file);
+          // 保留条目：按原文件形状回写（数组 / 对象），只留未消费的那几条。
+          let wasArray = true;
+          try {
+            const rawParsed = JSON.parse(fs.readFileSync(item.file, 'utf8'));
+            wasArray = Array.isArray(rawParsed);
+          } catch { /* 读不懂就整文件保留，不当现场销毁 */ }
+          const out = wasArray ? keptEntries : keptEntries[0];
+          fs.writeFileSync(item.file, `${JSON.stringify(out, null, 2)}\n`, 'utf8');
+          kept += 1;
+          consumedEntries += consumedCount;
         }
         if (kept > 0) {
-          console.log(`[build-index] --consume：保留 ${kept} 个被处置台账挡下的 pending 文件（不删，留作复核现场）`);
+          console.log(`[build-index] --consume：保留 ${kept} 个 pending 文件（台账挡下 / 未批准残留，留作复核现场）；消费 ${consumedEntries} 条已批准条目`);
         }
         for (const d of fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir) : []) {
           const full = path.join(pendingDir, d);
