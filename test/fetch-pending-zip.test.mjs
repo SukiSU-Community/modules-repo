@@ -303,3 +303,83 @@ test('ID_SEG_RE 的口径与 worker pendingPathSegment 同源', () => {
     assert.equal(ID_SEG_RE.test(no), false, JSON.stringify(no));
   }
 });
+
+// ── F-01/F-02/F-05：缓存复核、声明大小比对、魔数 4 字节 ──────────────────────
+
+function zipBytes(head) { return Buffer.from(head); }
+
+test('F-01 缓存复用：旧包与本次声明摘要不符时作废重下，不把残留包当送审包', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fpz-cache-'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fpz-cache-out-'));
+  const oldBytes = zipBytes([0x50, 0x4b, 0x05, 0x06]);
+  const newBytes = zipBytes([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00]);
+  const newSha = createHash('sha256').update(newBytes).digest('hex');
+  const url = `https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/${newSha}.zip`;
+  // 先在目标位置放一份旧字节，模拟上一轮残留。
+  fs.writeFileSync(path.join(outDir, 'demo_mod-7.zip'), oldBytes);
+  const pending = path.join(tmp, 'pending.json');
+  fs.writeFileSync(pending, JSON.stringify({
+    id: 'demo_mod',
+    versions: [{ version: 'v1', versionCode: 7, zipUrl: url, sha256: newSha, size: newBytes.length }],
+  }));
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => new Response(newBytes, { status: 200 });
+  let code;
+  try {
+    code = await main([pending, '--out-dir', outDir]);
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.equal(code, 0);
+  const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest[0].sha256, newSha, '缓存旧包必须被识别为不符并重下');
+  assert.deepEqual(fs.readFileSync(path.join(outDir, 'demo_mod-7.zip')), newBytes);
+});
+
+test('F-02 声明 size 与实际字节不一致 → 记 error 不送审', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fpz-size-'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fpz-size-out-'));
+  const bytes = zipBytes([0x50, 0x4b, 0x05, 0x06]);
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  const url = `https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/${sha}.zip`;
+  const pending = path.join(tmp, 'pending.json');
+  fs.writeFileSync(pending, JSON.stringify({
+    id: 'demo_mod',
+    versions: [{ version: 'v1', versionCode: 7, zipUrl: url, sha256: sha, size: bytes.length + 1 }],
+  }));
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => new Response(bytes, { status: 200 });
+  let code;
+  try {
+    code = await main([pending, '--out-dir', outDir]);
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.equal(code, 1);
+  const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+  assert.match(manifest[0].error, /大小不匹配/);
+});
+
+test('F-05 魔数补齐 4 字节：只以 PK 开头的垃圾响应被拒', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fpz-magic-'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fpz-magic-out-'));
+  const garbage = Buffer.from('PKxxxxxxxxxxxx');
+  const sha = createHash('sha256').update(garbage).digest('hex');
+  const url = `https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/${sha}.zip`;
+  const pending = path.join(tmp, 'pending.json');
+  fs.writeFileSync(pending, JSON.stringify({
+    id: 'demo_mod',
+    versions: [{ version: 'v1', versionCode: 7, zipUrl: url, sha256: sha, size: garbage.length }],
+  }));
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => new Response(garbage, { status: 200 });
+  let code;
+  try {
+    code = await main([pending, '--out-dir', outDir]);
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.equal(code, 1);
+  const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+  assert.match(manifest[0].error, /不是 zip/);
+});

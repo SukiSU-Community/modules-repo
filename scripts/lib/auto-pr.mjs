@@ -20,13 +20,12 @@
  */
 
 import { MAX_JSON_BYTES } from './http-safe.mjs';
+import { matchPendingPath } from './pending-path.mjs';
 
 export const AUTO_PR_STATE_PATH = 'json/repo-state.json';
 export const AUTO_PR_MAX_FILES = 21;
 export const AUTO_PR_FILE_MAX_BYTES = 512 * 1024;
 export const AUTO_PR_TOTAL_MAX_BYTES = 2 * 1024 * 1024;
-
-const PENDING_PATH_RE = /^pending\/([A-Za-z0-9._-]+)\/([1-9][0-9]*)\.json$/;
 
 /**
  * 本地预检。返回问题清单（空数组 = 通过）。
@@ -66,7 +65,7 @@ export function checkAutoPrFiles(files) {
       continue;
     }
 
-    const m = PENDING_PATH_RE.exec(f.path);
+    const m = matchPendingPath(f.path);
     if (!m) {
       problems.push(`不允许的路径：${f.path}（只允许 pending/<id>/<versionCode>.json 与 ${AUTO_PR_STATE_PATH}）`);
       continue;
@@ -78,8 +77,8 @@ export function checkAutoPrFiles(files) {
       problems.push(`${f.path} 不是合法 JSON`);
       continue;
     }
-    const id = m[1];
-    const versionCode = Number(m[2]);
+    const id = m.id;
+    const versionCode = m.versionCode;
     if (!json || typeof json !== 'object' || json.id !== id) {
       problems.push(`${f.path} 里的 id 与路径不一致`);
     }

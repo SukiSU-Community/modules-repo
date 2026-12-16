@@ -618,6 +618,12 @@ export function checkAutoEntry(entry, index, ctx = {}) {
   }
 
   // ── digest 绑定（第 1 条）：本守卫的核心 ────────────────────────────────────────
+  // 责任分工（边界）：这里**只做条目内字段自洽**——repoDigest 必须等于条目自己写的
+  // `sha256:${sha256}` 这串摘要；本脚本不下载 zip、不联网，不去复核「下载下来的字节」
+  // 是不是这个摘要。实下载字节的 sha256 复核在 scripts/fetch-pending-zip.mjs 的
+  // verifyBytes（约 282-299 行：空 / 魔数 / 声明大小 / 声明摘要四道比对）；下载链路
+  // 由 audit.yml 的 locate → fetch-pending-zip 串起来。两边分工：这里挡「条目自己写的
+  // 摘要与 digest 对不上」，那边挡「下载到的包与声明摘要对不上」。
   const sha = typeof v.sha256 === 'string' ? v.sha256.trim().toLowerCase() : '';
   if (!SHA256_RE.test(sha)) return deny(`${id}：${label} 的 sha256 不是 64 位十六进制：${JSON.stringify(v.sha256)}`);
   const digest = typeof v.repoDigest === 'string' ? v.repoDigest.trim().toLowerCase() : '';

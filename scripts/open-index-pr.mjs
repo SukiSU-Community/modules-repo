@@ -31,10 +31,11 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
+import { PENDING_PATH_RE } from './lib/pending-path.mjs';
+
 export const INDEX_FILE = 'json/modules.json';
 export const PENDING_DIR = 'pending';
 const BRANCH_RE = /^index\/rebuild-\d{1,20}$/;
-const PENDING_PATH_RE = /^pending\/[A-Za-z0-9._-]{1,64}\/[0-9]{1,12}\.json$/;
 
 function git(root, args) {
   return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' });

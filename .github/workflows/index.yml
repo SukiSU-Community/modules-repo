@@ -320,6 +320,35 @@ jobs:
           fi
           echo "索引 PR #${PR_NUMBER} 已过检；合并由它自己那条 run 的 merge-index 作业完成。"
 
+      # 清理上一轮留下的孤儿索引 PR：分支名 `index/rebuild-<run_id>`，新一轮重建开出
+      # 新分支后，旧的 open PR 就是没人再复核的堆积物。只关「非本次 run」的 open 索引 PR，
+      # 不动当前分支；失败只告警，不影响主流程（分支删除需要 contents 写权限，本 workflow
+      # 只有 read，故只关 PR、不删分支，遗留分支留待人工/后续权限清理）。
+      - name: 关闭上一轮遗留的孤儿索引 PR
+        if: steps.openpr.outputs.has_changes == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          RUN_BRANCH="index/rebuild-${RUN_ID}"
+          orphans="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --json number,headRefName --limit 100 \
+            | node -e '
+              const fs=require("fs");
+              const all=JSON.parse(fs.readFileSync(0,"utf8"));
+              const cur=process.env.RUN_BRANCH;
+              const orphans=all.filter((p)=>/^index\/rebuild-\d+$/.test(p.headRefName) && p.headRefName!==cur);
+              process.stdout.write(orphans.map((p)=>String(p.number)).join("\n"));
+            ' || true)"
+          for n in $orphans; do
+            [ -z "$n" ] && continue
+            echo "::notice::关闭孤儿索引 PR #${n}（已被新一轮重建取代）。"
+            gh pr close "$n" --repo "$GITHUB_REPOSITORY" \
+              --comment "上一轮 `Rebuild Index From Main` 遗留的孤儿索引 PR；新一轮重建已开出新分支，旧 PR 内容已被取代，关闭以免堆积。" \
+              || echo "::warning::关闭孤儿索引 PR #${n} 失败（不影响本次索引重建），可人工处理。"
+          done
+
       - name: 把结果贴回 PR
         if: always()
         uses: actions/github-script@v7
@@ -366,11 +395,14 @@ jobs:
               issue_number: rep.pr, owner: context.repo.owner, repo: context.repo.repo, body,
             });
 
+      # 只要盖章这一步没成功（failure / cancelled 都算），本 run 就标红：
+      # 只认 failure 会漏掉 cancelled（runner 中断 / 被取消）那一档，结果是「索引没重建、
+      # run 看起来不是失败」。下游 build/validate/openpr 的闸同样只认 success。
       - name: 未获批准时让本 run 红
-        if: steps.stamp.outcome == 'failure'
+        if: steps.stamp.outcome != 'success'
         shell: bash
         run: |
-          echo "::error::publish-from-main 拒绝盖章：原因见上一步与 PR 上的说明。"
+          echo "::error::publish-from-main 拒绝盖章（stamp 结局：${{ steps.stamp.outcome }}）：原因见上一步与 PR 上的说明。"
           echo "模块不会进正式索引 —— 这不是可以忽略的告警。"
           exit 1
 

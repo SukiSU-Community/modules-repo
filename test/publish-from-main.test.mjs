@@ -990,7 +990,7 @@ test('merge-index 合并之后必须 purge CDN，且顺序在合并之后', () =
     const at = code.indexOf('  merge-index:');
     const next = code.slice(at + 2).search(/^ {2}[A-Za-z_-]+:$/m);
     const job = next < 0 ? code.slice(at) : code.slice(at, at + 2 + next);
-    assert.match(job, /node scripts\/purge-cdn\.mjs/, '清缓存要交给脚本，判据不在 YAML 里再写一遍');
+    assert.match(job, /node "\$SCRIPTS_DIR\/purge-cdn\.mjs"/, '清缓存要交给脚本，判据不在 YAML 里再写一遍；脚本目录按前缀推导，不硬编 scripts/');
     // repo variable 不会自动变成环境变量 —— 不显式传，README 里那句
     // 「其它镜像放进 CDN_PURGE_URLS」就是一条配了也不生效的死配置。
     assert.match(job, /CDN_PURGE_URLS: \$\{\{ vars\.CDN_PURGE_URLS \}\}/, 'CDN_PURGE_URLS 必须显式传给脚本');
