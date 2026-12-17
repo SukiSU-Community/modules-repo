@@ -164,7 +164,10 @@ test('字段形状不合格的条目逐条抛（sha256 / uid / by / reason / at 
   assert.throws(() => parseDispositions(doc(d({ at: '2026-10-11 00:00:00' }))), /at 必须是带时区/);
   assert.throws(() => parseDispositions(doc(d({ kind: 'ban' }))), /kind 必须是 revoke \/ deny/);
   assert.throws(() => parseDispositions(doc('字符串')), /条目必须是对象/);
-  assert.throws(() => parseDispositions(doc(d({ versionCode: 'abc' }))), /versionCode 不是数字/);
+  assert.throws(() => parseDispositions(doc(d({ versionCode: 'abc' }))), /versionCode 必须是非负整数/);
+  for (const bad of [1.5, -1, true, '1e3', '01']) {
+    assert.throws(() => parseDispositions(doc(d({ versionCode: bad }))), /versionCode 必须是非负整数/, JSON.stringify(bad));
+  }
 });
 
 test('归一化：sha 转小写、at 统一成 ISO、缺 note 给空串、可选 verify 保留', () => {

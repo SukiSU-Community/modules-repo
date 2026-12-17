@@ -125,7 +125,18 @@ function normalizeOne(d, ctx) {
   if (hasVc && !hasId) fail('versionCode 必须与 id 同时出现', ctx);
   if (hasSha && !SHA256_RE.test(d.sha256.trim())) fail(`sha256 不是 64 位十六进制：${JSON.stringify(d.sha256)}`, ctx);
   if (hasUid && !UID_RE.test(d.coolapkUid.trim())) fail(`coolapkUid 不是 4~12 位数字：${JSON.stringify(d.coolapkUid)}`, ctx);
-  if (hasVc && !Number.isFinite(Number(d.versionCode))) fail(`versionCode 不是数字：${JSON.stringify(d.versionCode)}`, ctx);
+  let vcValue;
+  if (hasVc) {
+    // 与 Worker dispositions.ts 同口径：非负整数（数字或纯数字串），拒绝 1.5 / -1 / true / '1e3'。
+    const rawVc = d.versionCode;
+    const vcText = typeof rawVc === 'number'
+      ? (Number.isSafeInteger(rawVc) && rawVc >= 0 ? String(rawVc) : '')
+      : typeof rawVc === 'string'
+        ? rawVc.trim()
+        : '';
+    if (!/^(0|[1-9][0-9]{0,11})$/.test(vcText)) fail(`versionCode 必须是非负整数：${JSON.stringify(d.versionCode)}`, ctx);
+    vcValue = Number(vcText);
+  }
 
   // 无主章在追责链上是零价值 —— 与 pending 章 isApproved() 同一条理由。
   if (!isNonEmptyString(d.by)) fail('by 不能为空：下了处置必须留名，且是可回访的指针', ctx);
@@ -147,7 +158,7 @@ function normalizeOne(d, ctx) {
   if (hasId) norm.id = d.id.trim();
   if (hasSha) norm.sha256 = d.sha256.trim().toLowerCase();
   if (hasUid) norm.coolapkUid = d.coolapkUid.trim();
-  if (hasVc) norm.versionCode = Number(d.versionCode);
+  if (hasVc) norm.versionCode = vcValue;
   // v2 的两个可选字段。**不参与匹配** —— 命中与否仍然只看上面那四个选择器，
   // 这里加了字段就加判据等于悄悄改作用域。
   if (d.subject !== undefined) norm.subject = normalizeSubject(d.subject, ctx);
