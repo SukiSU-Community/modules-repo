@@ -547,6 +547,24 @@ test('不传 --changed 就是全部 pending：所以 workflow 必须在空列表
     'changed_count 为 0 时必须整步跳过，不能靠省略 --changed');
 });
 
+test('changed_count 为 0 时不能把 run 判红：没有要盖的章 ≠ 该盖而被拒', () => {
+  // 实测（run 50044631515 / 49816161901）：只改 workflow 的维护 PR 合进 main 后
+  // workflow_run 仍会触发本 workflow，changed_count=0 让盖章步骤被跳过（outcome=skipped），
+  // 而「未获批准时让本 run 红」只看 stamp != success 就 exit 1 —— 每一次都会红一个假失败。
+  // 判红仍然必须保留：changed_count > 0 且盖章失败/被取消时，那才是真的「该盖没盖」。
+  for (const f of INDEX_COPIES) {
+    const yml = fs.readFileSync(f, 'utf8');
+    const at = yml.indexOf('name: 未获批准时让本 run 红');
+    assert.ok(at > 0);
+    const head = yml.slice(at, at + 220);
+    assert.match(
+      head,
+      /if:\s*steps\.stamp\.outcome\s*!=\s*'success'\s*&&\s*steps\.layout\.outputs\.changed_count\s*!=\s*'0'/,
+      '未获批准判红必须排除「本次提交根本没带入 pending」这一格，否则每次维护 PR 都会假红',
+    );
+  }
+});
+
 test('合并成功之后必须显式 dispatch index.yml：push 那条路对机器人合并是死的', () => {
   for (const f of AUDIT_COPIES) {
     const yml = fs.readFileSync(f, 'utf8');
