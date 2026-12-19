@@ -1,0 +1,61 @@
+{
+  "id": "zygisk_lsposed",
+  "name": "LSPosed",
+  "author": "LSPosed Developers",
+  "description": "Another enhanced implementation of Xposed Framework. Supports Android 9 ~ 17. Requires Zygisk enabled.",
+  "versions": [
+    {
+      "version": "v2.2.3 (7982)",
+      "versionCode": 7982,
+      "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31.zip",
+      "size": 6155062,
+      "time": 1797683838122,
+      "sha256": "1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31",
+      "repoTag": "v2.2.3",
+      "repoDigest": "sha256:1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31"
+    }
+  ],
+  "sourceCheck": {
+    "verdict": "unreadable",
+    "via": [],
+    "evidence": [],
+    "reason": "未填写来源（本次只提供了源码仓库）"
+  },
+  "repoUrl": "https://github.com/LSPosed/LSPosed",
+  "repoVerified": true,
+  "repoCheckedAt": 1797683835949,
+  "updateJson": "https://lsposed.zip/update.json",
+  "uploader": "彧祜",
+  "coolapkUid": "2781460",
+  "pledge": {
+    "version": "pledge-v3",
+    "atMs": 1797683838122
+  },
+  "ownership": {
+    "nonce": "",
+    "proofPrefix": "",
+    "via": "session",
+    "verifiedAt": 1797676390172,
+    "sessionIssuedAt": 1797676390172
+  },
+  "identity": {
+    "capturedAt": 1797676390172,
+    "username": "彧祜",
+    "displayUsername": "彧祜",
+    "level": 4,
+    "bio": "0299dce8945f70a17a92c4ff",
+    "regdate": 1562571600,
+    "logintime": 1797683402,
+    "userAvatar": "http://avatar.coolapk.com/data/002/78/14/60_avatar_big.jpg?t=1733673716",
+    "userBigAvatar": "http://avatar.coolapk.com/data/002/78/14/60_avatar_big.jpg?t=1733673716",
+    "cover": "http://avatar.coolapk.com/cover/17/77/43/2781460_1777438636.jpg",
+    "follow": 202,
+    "fans": 31,
+    "be_like_num": 455,
+    "sessionIssuedAt": 1797676390172
+  },
+  "storage": "github-release-asset",
+  "releaseTag": "assets-v1",
+  "assetName": "1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31.zip",
+  "submittedAt": "2026-12-19T12:37:18.122Z"
+}
