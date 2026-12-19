@@ -1,6 +1,6 @@
 {
   "name": "SukiSU-Ultra Modules",
-  "lastUpdate": 1794502251137,
+  "lastUpdate": 1797691871227,
   "modules": [
     {
       "id": "device_faker",
@@ -18,6 +18,33 @@
         }
       ],
       "verified": false
+    },
+    {
+      "id": "zygisk_lsposed",
+      "name": "LSPosed",
+      "author": "LSPosed Developers",
+      "description": "Another enhanced implementation of Xposed Framework. Supports Android 9 ~ 17. Requires Zygisk enabled.",
+      "uploader": "彧祜",
+      "coolapkUid": "2781460",
+      "submittedAt": 1797683838122,
+      "repoUrl": "https://github.com/LSPosed/LSPosed",
+      "repoVerified": true,
+      "repoCheckedAt": 1797683835949,
+      "updateJson": "https://lsposed.zip/update.json",
+      "versions": [
+        {
+          "version": "v2.2.3 (7982)",
+          "versionCode": 7982,
+          "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31.zip",
+          "size": 6155062,
+          "time": 1797683838122,
+          "sha256": "1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31",
+          "repoTag": "v2.2.3",
+          "repoDigest": "sha256:1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31"
+        }
+      ],
+      "verified": false,
+      "repoCoversLatest": true
     }
   ]
 }
