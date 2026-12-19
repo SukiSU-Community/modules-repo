@@ -1765,7 +1765,9 @@ jobs:
                 && (String(x.zip || '').split(/[\\/]/).pop() === pkg
                   || `${x.id || ''}-${x.versionCode || ''}.zip` === pkg));
               if (!rec || typeof rec.pending !== 'string' || !rec.pending) return null;
-              return safeJson(rec.pending) || safeJson(path.join(process.cwd(), rec.pending)) || null;
+              const data = safeJson(rec.pending) || safeJson(path.join(process.cwd(), rec.pending)) || null;
+              if (!data || typeof data !== 'object') return null;
+              return { data, versionCode: rec.versionCode };
             };
             const pendings = pkgs.map(pendingFor).filter(Boolean);
             const RULE_ZH = {
@@ -1818,30 +1820,41 @@ jobs:
             // 源码仓库：Worker 只有确认「仓库公开存在 + 这次 zip 的 sha256 与该仓库 Release 资产或
             // checksums.txt 对得上」才会写 repoVerified:true。它是正向来源信号，不是免检通行证 ——
             // 下面结论与拦截判据仍以扫描/AI/台账为准，这里只把事实讲清楚。
-            const repoPend = pendings.find((x) => x && typeof x.repoUrl === 'string' && x.repoUrl.trim());
+            const repoPends = pendings.filter((x) => x && x.data && typeof x.data.repoUrl === 'string' && x.data.repoUrl.trim());
+            const repoCheck = (p) => {
+              const d = p.data;
+              const vs = Array.isArray(d.versions) ? d.versions : [];
+              const tagged = p.versionCode != null
+                ? vs.find((v) => v && typeof v.repoTag === 'string' && v.repoTag.trim()
+                    && String(v.versionCode) === String(p.versionCode))
+                : vs.find((v) => v && typeof v.repoTag === 'string' && v.repoTag.trim());
+              return { url: d.repoUrl.trim(), license: typeof d.repoLicense === 'string' ? d.repoLicense.trim() : '',
+                repoVerified: d.repoVerified === true, tagged };
+            };
             const repoLines = [];
             if (!manifest.length && !pendings.length) {
               repoLines.push('- 📦 **源码仓库**：本轮没有投稿元数据（例如手动触发），不展示源码核对结果');
-            } else if (!repoPend) {
+            } else if (!pendings.length) {
+              repoLines.push('- 📦 **源码仓库**：投稿元数据没读到，暂时无法展示源码核对结果，结论只依据包内容的扫描结果');
+            } else if (!repoPends.length) {
               repoLines.push('- 📦 **源码仓库**：这次投稿没有填写公开源码仓库，结论只依据包内容的扫描结果');
             } else {
-              const repoUrl = inert(seal(repoPend.repoUrl.trim()));
-              const vs = Array.isArray(repoPend.versions) ? repoPend.versions : [];
-              const tagged = vs.find((v) => v && typeof v.repoTag === 'string' && v.repoTag.trim());
-              const lic = typeof repoPend.repoLicense === 'string' && repoPend.repoLicense.trim()
-                ? `，许可证 \`${inert(seal(repoPend.repoLicense.trim()))}\`` : '';
-              if (repoPend.repoVerified === true && tagged) {
-                const digest = typeof tagged.repoDigest === 'string' && tagged.repoDigest.trim()
-                  ? `（文件摘要 \`${inert(seal(tagged.repoDigest.trim().slice(0, 23)))}…\`）` : '';
-                repoLines.push(`- 📦 **源码仓库**：\`${repoUrl}\``);
-                repoLines.push(`- ✅ **源码已核对**：本次上传的包与仓库发布 \`${inert(seal(tagged.repoTag.trim()))}\` 里的文件完全一致${lic}${digest}。说明它不是别人另外重打包的版本，来源可以追溯。`);
-              } else {
-                repoLines.push(`- 📦 **源码仓库**：\`${repoUrl}\`（已填写，但本次提交没能和仓库的 Release 或 checksums.txt 对上，因此暂不标为“已核对”，仍按扫描结果判断）`);
+              for (const p of repoPends) {
+                const { url, license, repoVerified, tagged } = repoCheck(p);
+                const repoUrl = inert(seal(url));
+                const lic = license ? `，许可证 \`${inert(seal(license))}\`` : '';
+                if (repoVerified && tagged) {
+                  const digest = typeof tagged.repoDigest === 'string' && tagged.repoDigest.trim()
+                    ? `（文件摘要 \`${inert(seal(tagged.repoDigest.trim().slice(0, 23)))}…\`）` : '';
+                  repoLines.push(`- 📦 **源码仓库**：\`${repoUrl}\``);
+                  repoLines.push(`- ✅ **源码已核对**：本次上传的包与仓库发布 \`${inert(seal(tagged.repoTag.trim()))}\` 里的文件完全一致${lic}${digest}。说明它不是别人另外重打包的版本，来源可以追溯。`);
+                } else {
+                  repoLines.push(`- 📦 **源码仓库**：\`${repoUrl}\`（已填写，但本次提交没能和仓库的 Release 或 checksums.txt 对上，因此暂不标为“已核对”，仍按扫描结果判断）`);
+                }
               }
             }
-            const repoVerified = Boolean(repoPend && repoPend.repoVerified === true
-              && Array.isArray(repoPend.versions)
-              && repoPend.versions.some((v) => v && typeof v.repoTag === 'string' && v.repoTag.trim()));
+            const allHaveRepoUrl = pendings.length > 0 && pendings.every((x) => x && x.data && typeof x.data.repoUrl === 'string' && x.data.repoUrl.trim());
+            const repoVerified = allHaveRepoUrl && repoPends.every((p) => { const c = repoCheck(p); return c.repoVerified && c.tagged; });
 
             // 汇总风险/覆盖/能力读数
             const maliceMap = new Map();
@@ -1856,8 +1869,9 @@ jobs:
               }
             }
             const reasonsText = String(process.env.REASONS || '');
-            const malicious = maliceMap.size > 0 || /命中恶意行为链/.test(reasonsText);
-            if (malicious && maliceMap.size === 0) maliceMap.set('ai', 'AI 安全员判定存在恶意行为');
+            const malicious = maliceMap.size > 0 || /命中恶意行为链/.test(reasonsText)
+              || allReports.some((r) => r && r.malice && r.malice.malicious === true);
+            if (malicious && maliceMap.size === 0) maliceMap.set('blocked', '命中上架拦截规则（详见技术读数）');
             const maliceNames = [...maliceMap.values()];
             const gapIds = uniqFromReports((r) => (r.annotation && r.annotation.coverageGaps) || []);
             const capIds = uniqFromReports((r) => (r.annotation && r.annotation.capabilities) || []);
