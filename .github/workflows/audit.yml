@@ -1532,6 +1532,7 @@ jobs:
         with:
           script: |
             const fs = require('fs');
+            const path = require('path');
             const dir = 'audit-out';
             // 与 triage 同一口径：开关 off 与凭据缺失都写 disabled，文案分开。
             let aiMode = '';
@@ -1743,10 +1744,224 @@ jobs:
               + `- 依据：${inert(reasonsCap.text)}${moreNote(reasonsCap.hidden, '条')}\n`
               + `- 复核方式：${inert(aiNoteCap.text)}${moreNote(aiNoteCap.hidden, '字')}\n`;
 
-            let intro = '## 模块投稿安全审核\n\n';
+            // ---- 给投稿者看的人话摘要：只把已有读数翻译成中文，不改任何判定 ----
+            // 投稿者多数不是安全工程师；原来开头直接甩 HIGH / auto-approve / 16 条 high 级发现，
+            // 「风险等级 HIGH」与「已自动合入」放在一起还会自相矛盾。这里先讲结论、再讲机器查了什么，
+            // 把内部术语统一收进下面的「技术读数」折叠块；结构化细节块（静态报告 · / AI 安全员 ·）
+            // 原样保留，harvest-evidence.mjs 与既有用例仍按原格式解析。
+            const safeJson = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } };
+            const reports = {};
+            for (const p of pkgs) {
+              const rep = safeJson(`${dir}/${p}.audit.json`);
+              if (rep && typeof rep === 'object') reports[p] = rep;
+            }
+            const allReports = Object.values(reports);
+            const manifest = (() => {
+              const m = safeJson(`${dir}/zips/manifest.json`);
+              return Array.isArray(m) ? m : [];
+            })();
+            const pendingFor = (pkg) => {
+              const rec = manifest.find((x) => x && typeof x === 'object'
+                && (String(x.zip || '').split(/[\\/]/).pop() === pkg
+                  || `${x.id || ''}-${x.versionCode || ''}.zip` === pkg));
+              if (!rec || typeof rec.pending !== 'string' || !rec.pending) return null;
+              return safeJson(rec.pending) || safeJson(path.join(process.cwd(), rec.pending)) || null;
+            };
+            const pendings = pkgs.map(pendingFor).filter(Boolean);
+            const RULE_ZH = {
+              // 上架拦截名单（真正决定拦不拦的那一份）
+              PIPE_TO_SHELL: '把网络或管道里的内容直接喂给 shell 执行',
+              DOWNLOAD_THEN_EXEC: '先下载再执行（下载的东西审核时看不到）',
+              DOWNLOAD_TO_MODULE_EXEC: '下载到模块目录后再执行',
+              OBFUSCATED_DECODE_EXEC: '先解码再直接执行（隐藏真正内容）',
+              SELINUX_DISABLE: '关闭 SELinux（系统安全防护）',
+              EXEC_INDIRECT: '通过变量间接执行命令，看不清执行的是谁',
+              WRITE_SYSTEM_VENDOR: '往系统分区 /vendor 写文件',
+              STRUCT_SYMLINK: '压缩包里带有符号链接',
+              STRUCT_UNSAFE_PATH: '压缩包里有绝对路径或 ../ 越界路径',
+              STRUCT_DUPLICATE_NAME: '压缩包里有重名文件（解压时谁覆盖谁说不准）',
+              STRUCT_ZIP_BOMB: '压缩比异常（疑似 zip 炸弹）',
+              INLINE_REMOTE_EXEC: '不落地就直接执行远程代码',
+              RAW_BLOCK_WRITE: '直接写系统裸分区 /dev/block',
+              NET_REDIRECT_WITH_MAC_RELAX: '网络流量被改道，同时放松了 SELinux',
+              // 能力/功能标签（只说明模块会做什么，不等于恶意）
+              STRUCT_BINARY: '包内含二进制文件（可执行程序、动态库或 APK）',
+              EXEC_BUNDLED_FILE: '会执行模块自带的文件',
+              MODDIR_RUNTIME_WRITE: '运行时会往模块目录写文件',
+              NETWORK_FETCH: '会联网请求或下载内容',
+              SUSPICIOUS_DOMAIN: '脚本里出现外部域名',
+              RM_RF_MUTABLE: '会删除可变目录（例如临时目录）',
+              PRIVACY_EMAIL: '出现邮箱地址',
+              PROP_BOOT_SPOOF: '可能修改启动属性（root 模块常见做法）',
+              VERIFIED_BOOT_SPOOF: '可能调整验证启动状态',
+              MAGISK_POLICY_LIVE: '会调整 SELinux 策略',
+              SELINUX_POLICY_RELAX: '会放松 SELinux 策略',
+              SELINUX_TYPE_PERMISSIVE: '会把 SELinux 类型调成宽松模式',
+              // 覆盖度提示
+              AUDIT_COVERAGE_TRUNCATED: '有大文件超过读取上限，只检查了前 128KB',
+              AUDIT_COVERAGE_METADATA: '部分条目的元数据没有读到',
+              STRUCT_ENCRYPTED: '压缩包里有加密内容，扫描器读不到',
+              STRUCT_RATIO: '单文件压缩比偏高',
+              STRUCT_ENTRY_COUNT: '压缩包条目数量偏多',
+              STRUCT_UNSUPPORTED_METHOD: '使用了不支持的解压方式，扫描器读不到',
+              STRUCT_UNREADABLE: '有条目解压失败，扫描器读不到',
+            };
+            const ruleZh = (id) => RULE_ZH[String(id || '')] || `规则 ${seal(id)}`;
+            const listZh = (xs, max) => {
+              const arr = [...new Set(xs.map((x) => seal(x)).filter(Boolean))];
+              return `${arr.slice(0, max).map(ruleZh).join('、')}${arr.length > max ? ` 等 ${arr.length} 项` : ''}`;
+            };
+            const uniqFromReports = (getter) => [...new Set(allReports.flatMap((r) => {
+              try { const v = getter(r); return Array.isArray(v) ? v : []; } catch { return []; }
+            }))];
+
+            // 源码仓库：Worker 只有确认「仓库公开存在 + 这次 zip 的 sha256 与该仓库 Release 资产或
+            // checksums.txt 对得上」才会写 repoVerified:true。它是正向来源信号，不是免检通行证 ——
+            // 下面结论与拦截判据仍以扫描/AI/台账为准，这里只把事实讲清楚。
+            const repoPend = pendings.find((x) => x && typeof x.repoUrl === 'string' && x.repoUrl.trim());
+            const repoLines = [];
+            if (!manifest.length && !pendings.length) {
+              repoLines.push('- 📦 **源码仓库**：本轮没有投稿元数据（例如手动触发），不展示源码核对结果');
+            } else if (!repoPend) {
+              repoLines.push('- 📦 **源码仓库**：这次投稿没有填写公开源码仓库，结论只依据包内容的扫描结果');
+            } else {
+              const repoUrl = inert(seal(repoPend.repoUrl.trim()));
+              const vs = Array.isArray(repoPend.versions) ? repoPend.versions : [];
+              const tagged = vs.find((v) => v && typeof v.repoTag === 'string' && v.repoTag.trim());
+              const lic = typeof repoPend.repoLicense === 'string' && repoPend.repoLicense.trim()
+                ? `，许可证 \`${inert(seal(repoPend.repoLicense.trim()))}\`` : '';
+              if (repoPend.repoVerified === true && tagged) {
+                const digest = typeof tagged.repoDigest === 'string' && tagged.repoDigest.trim()
+                  ? `（文件摘要 \`${inert(seal(tagged.repoDigest.trim().slice(0, 23)))}…\`）` : '';
+                repoLines.push(`- 📦 **源码仓库**：\`${repoUrl}\``);
+                repoLines.push(`- ✅ **源码已核对**：本次上传的包与仓库发布 \`${inert(seal(tagged.repoTag.trim()))}\` 里的文件完全一致${lic}${digest}。说明它不是别人另外重打包的版本，来源可以追溯。`);
+              } else {
+                repoLines.push(`- 📦 **源码仓库**：\`${repoUrl}\`（已填写，但本次提交没能和仓库的 Release 或 checksums.txt 对上，因此暂不标为“已核对”，仍按扫描结果判断）`);
+              }
+            }
+            const repoVerified = Boolean(repoPend && repoPend.repoVerified === true
+              && Array.isArray(repoPend.versions)
+              && repoPend.versions.some((v) => v && typeof v.repoTag === 'string' && v.repoTag.trim()));
+
+            // 汇总风险/覆盖/能力读数
+            const maliceMap = new Map();
+            for (const r of allReports) {
+              const m = r && r.malice;
+              if (m && m.malicious === true && Array.isArray(m.hits)) {
+                for (const h of m.hits) {
+                  if (!h) continue;
+                  if (h.source === 'ai') maliceMap.set('ai', 'AI 安全员判定存在恶意行为');
+                  else maliceMap.set(String(h.ruleId || 'unknown'), ruleZh(h.ruleId));
+                }
+              }
+            }
+            const reasonsText = String(process.env.REASONS || '');
+            const malicious = maliceMap.size > 0 || /命中恶意行为链/.test(reasonsText);
+            if (malicious && maliceMap.size === 0) maliceMap.set('ai', 'AI 安全员判定存在恶意行为');
+            const maliceNames = [...maliceMap.values()];
+            const gapIds = uniqFromReports((r) => (r.annotation && r.annotation.coverageGaps) || []);
+            const capIds = uniqFromReports((r) => (r.annotation && r.annotation.capabilities) || []);
+            const revoked = uniqFromReports((r) => Array.isArray(r.revokedBundledRefs)
+              ? r.revokedBundledRefs.map((x) => x && x.resolvedEntry).filter(Boolean) : []);
+            const total = { high: 0, medium: 0, low: 0, info: 0 };
+            for (const r of allReports) {
+              const c = (r && r.counts) || {};
+              for (const k of Object.keys(total)) if (typeof c[k] === 'number') total[k] += c[k];
+            }
+            const totalFindings = total.high + total.medium + total.low + total.info;
+
+            const firstMeta = (allReports[0] && allReports[0].meta) || {};
+            const metaText = (v, n) => inert(seal(v).slice(0, n || 200));
+            const plainMeta = [];
+            if (firstMeta.name) plainMeta.push(`名称：**${metaText(firstMeta.name)}**`);
+            if (firstMeta.version) plainMeta.push(`版本：\`${metaText(firstMeta.version)}\``);
+            if (firstMeta.author) plainMeta.push(`作者：${metaText(firstMeta.author)}`);
+            if (firstMeta.description) plainMeta.push(`简介：${metaText(firstMeta.description, 140)}`);
+
             const disReason = capOne(process.env.DISPOSITION_REASON);
+            const aiPlain = inert(aiNoteCap.text).replace(/^AI\s*安全员[：:]?\s*/, '');
+            const plain = [];
+            plain.push('### 一句话结论');
+            plain.push('');
+            if (TRIAGE === 'success' && process.env.ACTION === 'auto-approve' && process.env.DISPOSITION === 'clear') {
+              plain.push('✅ **审核通过，PR 会自动合并进官方模块索引。**');
+              plain.push('');
+              plain.push(`机器检查了包里的文件，没有发现会被拦下上架的危险行为${repoVerified ? '；这个模块还填了公开源码仓库，本次上传的包能和仓库发布的文件对上，来源可以追溯' : ''}。`);
+            } else if (TRIAGE === 'success' && process.env.ACTION === 'auto-approve' && process.env.DISPOSITION === 'hit') {
+              plain.push('⛔ **未通过，PR 不会合并。**');
+              plain.push('');
+              plain.push('模块本身过了机器扫描，但**处置台账命中了下架或黑名单记录**（曾出过问题的模块/作者会被记在这里）。');
+            } else if (TRIAGE === 'success' && process.env.ACTION === 'auto-approve') {
+              plain.push('🛑 **暂时没有结论，PR 不会合并。**');
+              plain.push('');
+              plain.push('机器扫描这一步通过了，但处置台账（下架/黑名单核对）没有跑完或读不懂，所以不能自动放行。');
+            } else if (TRIAGE === 'success') {
+              plain.push('❌ **未通过，PR 不会合并。**');
+              plain.push('');
+              const why = malicious
+                ? `命中了“上架拦截名单”${maliceNames.length ? `：${maliceNames.join('、')}` : ''}`
+                : (gapIds.some((g) => ['STRUCT_ENCRYPTED', 'STRUCT_UNSUPPORTED_METHOD', 'STRUCT_UNREADABLE'].includes(g))
+                  || /读不到|读不懂/.test(reasonsText))
+                  ? '包里有内容扫描器读不到（例如加密或不支持的压缩方式），没法确认安全'
+                  : /首次收录|变更类型/.test(reasonsText)
+                    ? '扫描器没法确认这是首次投稿还是版本更新'
+                    : `没有满足自动上架条件${reasonsCap.text ? `：${inert(reasonsCap.text)}` : ''}`;
+              plain.push(`原因：**${why}**。`);
+            } else if (TRIAGE === 'failure') {
+              plain.push('🛠️ **审核机器自己出故障了，不是你的模块有问题。**');
+              plain.push('');
+              plain.push('审核脚本这一步没有正常跑完，PR 不会被自动关闭，也不会被当成拒稿；维护者修好后重跑即可。');
+            } else {
+              plain.push('⚠️ **本轮审核没有跑完，没有结论。**');
+              plain.push('');
+              plain.push('审核流程在出结论前就中止了，这不代表通过也不代表拒绝；PR 不会被自动合并，需要维护者看日志。');
+            }
+            plain.push('');
+            plain.push('### 这个模块');
+            plain.push('');
+            plain.push(`- 包文件：${pkgs.length ? pkgs.map((p) => `\`${inert(seal(p))}\``).join('、') : '（没有找到报告文件）'}`);
+            if (plainMeta.length) plain.push(`- ${plainMeta.join('　｜　')}`);
+            else if (idsCap.text) plain.push(`- 模块 id：\`${inert(idsCap.text)}\``);
+            plain.push('');
+            plain.push(repoLines.join('\n'));
+            plain.push('');
+            plain.push('### 机器查了什么');
+            plain.push('');
+            plain.push(malicious
+              ? `- ❌ **危险行为拦截名单**：命中${maliceNames.length ? `（${maliceNames.join('、')}）` : ''}`
+              : '- ✅ **危险行为拦截名单**：没有命中（这是决定能不能上架的主要一项）');
+            if (gapIds.length) {
+              plain.push(`- ⚠️ **文件读取完整度**：有 ${gapIds.length} 类内容没完全读到（${listZh(gapIds, 6)}）；读不到不等于恶意，但需要看下方报告确认`);
+            } else {
+              plain.push('- ✅ **文件读取完整度**：包里的文件都读到了并检查过');
+            }
+            if (totalFindings > 0) {
+              plain.push(`- 📊 **静态扫描提示**：共 ${totalFindings} 条（高 ${total.high} / 中 ${total.medium} / 低 ${total.low} / 信息 ${total.info}）。这些只是“模块会做什么”的标注（比如会联网、含二进制文件），**不等于恶意**，真正拦上架的是上面的拦截名单`);
+            } else if (allReports.length) {
+              plain.push('- 📊 **静态扫描提示**：没有扫出任何提示条目');
+            }
+            if (capIds.length) plain.push(`- 🏷️ **扫出的功能/能力标签**：${listZh(capIds, 8)}`);
+            if (revoked.length) {
+              plain.push(`- 📄 **包内被调用的文件**：扫描器读过 ${revoked.slice(0, 8).map((x) => `\`${inert(seal(x))}\``).join('、')}${revoked.length > 8 ? ` 等 ${revoked.length} 个` : ''}，内容里没有命中危险规则`);
+            }
+            plain.push(`- 🤖 **AI 安全员**：${aiPlain}${moreNote(aiNoteCap.hidden, '字')}`);
+            if (TRIAGE === 'success' && process.env.ACTION !== 'auto-approve') {
+              plain.push('');
+              plain.push('### 接下来怎么办');
+              plain.push('');
+              plain.push('- 按上面的原因修改模块（例如去掉危险行为、改用标准方式重新打包），然后**重新投稿**即可。');
+              plain.push('- 这条 PR 会被自动关闭，不需要在这里等回复；新投稿会开一条新的 PR。');
+            } else if (TRIAGE === 'success' && process.env.ACTION === 'auto-approve' && process.env.DISPOSITION === 'hit') {
+              plain.push('');
+              plain.push('### 台账记录');
+              plain.push('');
+              plain.push(`- 台账说：${inert(disReason.text)}${moreNote(disReason.hidden, '字')}`);
+            }
+
+            let intro = '## 模块投稿安全审核\n\n' + plain.join('\n') + '\n\n';
+            let tech = '';
             if (TRIAGE === 'success') {
-              intro += verdict(String(process.env.RISK).toUpperCase(),
+              tech += verdict(String(process.env.RISK).toUpperCase(),
                 '（取本 PR 全部报告里最严的一份）', ctLabel(process.env.CHANGE_TYPE));
               // 契约 §2.2（Q14）：判据跑成了、结论是 block 就是**终局**，不是「等人来签」。
               // 换轴前这里写着「本站没有人可以签它进来 —— 要翻案请在本 PR 里说明并附证据」，
@@ -1754,34 +1969,35 @@ jobs:
               // 去处指给投稿者看，他照着做只会一直等。所以文案改成「拒因 + 修好后可重新投稿」，
               // 并且这一步之后 PR 会被自动关（见「拒稿收口」那一步）。
               if (process.env.ACTION !== 'auto-approve') {
-                intro += '\n⛔ 未命中放行判据，本 PR 不会合入。拒因见下面「依据」那一行（逐条列出）。\n'
+                tech += '\n⛔ 未命中放行判据，本 PR 不会合入。拒因见上面「依据」那一行（逐条列出）。\n'
                   + '改好之后可以**重新投稿**：这一条 PR 会被自动关闭，新投稿开一条新的即可，不需要在这里等谁回复。\n';
               } else if (process.env.DISPOSITION === 'clear') {
-                intro += `\n✅ 静态扫描未发现风险且每份投稿都是首次收录，已自动合入索引。\n`;
+                tech += `\n✅ 静态扫描未发现风险且每份投稿都是首次收录，已自动合入索引。\n`;
               } else if (process.env.DISPOSITION === 'hit') {
                 // 「命中」不改退出码（disposition-check.mjs:132-135 那条设计：红会把报告与标签一起带走），
                 // 所以这一发的 audit 作业是绿的、分流写的确实是 auto-approve，红的是 approve（audit.yml 的
                 // DISPOSITION = hit 那一格）。不写这一支，评论就会对着一条被台账拦下的投稿念「已自动合入」。
-                intro += `\n⛔ 分流给出的是 auto-approve，但**处置台账命中**（下架或黑名单）：本 PR 不会合入。\n`
+                tech += `\n⛔ 分流给出的是 auto-approve，但**处置台账命中**（下架或黑名单）：本 PR 不会合入。\n`
                   + `- 台账说：${inert(disReason.text)}${moreNote(disReason.hidden, '字')}\n`;
               } else {
                 // 既不是 clear 也不是 hit = 台账那一格没给出结论（读不懂时它 exit 3，output 就是空的）。
-                intro += `\n🛑 分流给出的是 auto-approve，但处置台账那一格**没有结论**（这一步没跑完或台账读不懂）：这里不声称已合入 —— 合不合由 approve 判，不由这句判。\n`;
+                tech += `\n🛑 分流给出的是 auto-approve，但处置台账那一格**没有结论**（这一步没跑完或台账读不懂）：这里不声称已合入 —— 合不合由 approve 判，不由这句判。\n`;
               }
             } else if (TRIAGE === 'failure') {
               // 分流跑了但判不动、自己红的 —— 处置与标签是 #48 写死的字面量，等级**故意**是空的。
-              intro += verdict('（本轮没有等级：分流自己没过检）',
+              tech += verdict('（本轮没有等级：分流自己没过检）',
                 ' —— 这一格空着是判据，不是漏填', ctLabel(process.env.CHANGE_TYPE));
               // 契约 §2.2.1：这一格是**我们的**故障（audit-broken），不是投稿者的结论 ——
               // 所以 PR 不会被自动关，投稿者也不用「修好重投」。这两句话必须写清，
               // 否则他收到的信号是「我被拒了」，而他其实什么都没做错。
-              intro += '\n🛑 上面那个处置是**故障安全方向**（不放行），不是对这一个模块量出来的结论。风险等级填任何一档都是替一个没量过的等级说话；这条通道自己坏了，需要维护者看这条 run。\n';
-              intro += '这条 PR **不会被自动关闭**：修好 CI 之后重跑审核即可，你不需要重新投稿。\n';
+              tech += '\n🛑 上面那个处置是**故障安全方向**（不放行），不是对这一个模块量出来的结论。风险等级填任何一档都是替一个没量过的等级说话；这条通道自己坏了，需要维护者看这条 run。\n';
+              tech += '这条 PR **不会被自动关闭**：修好 CI 之后重跑审核即可，你不需要重新投稿。\n';
             } else {
-              intro += `- 本轮**没有判据**：分流决策这一步没有运行${brokenStep ? `（先红的是「${brokenStep[0]}」）` : ''}。\n`
+              tech += `- 本轮**没有判据**：分流决策这一步没有运行${brokenStep ? `（先红的是「${brokenStep[0]}」）` : ''}。\n`
                 + '- 因此这一条评论里没有任何风险等级、处置或标签结论 —— 不是「低风险」，也不是「不通过」，是没量。\n';
-              intro += '\n🛑 审核通道在出结论之前中止了。这不说明你的模块有没有风险，只说明我们这一侧没跑完；请维护者看这条 run 的日志。这条 PR 不会被自动合入。\n';
+              tech += '\n🛑 审核通道在出结论之前中止了。这不说明你的模块有没有风险，只说明我们这一侧没跑完；请维护者看这条 run 的日志。这条 PR 不会被自动合入。\n';
             }
+            intro += `<details><summary>技术读数（给维护者 / 想深挖的人）</summary>\n\n${tech}\n</details>\n`;
 
             let body;
             if (!pkgs.length) {
