@@ -1402,7 +1402,7 @@ jobs:
             const blockingGapSet=new Set(COVERAGE_BLOCKING_RULE_IDS);
             const blockingGaps=[...new Set(reports.flatMap((x)=>
               (Array.isArray(x.r.findings)?x.r.findings:[]).map((f)=>f&&f.ruleId)
-            ).filter((c)=>typeof c==="string"&&blockingGapSet.has(c))))];
+            ).filter((c)=>typeof c==="string"&&blockingGapSet.has(c)))];
             const coverage={ revokedCount:revoked.length,
               revokedEntries:[...new Set(revoked.map((e)=>e&&e.resolvedEntry).filter((s)=>typeof s==="string"&&s))],
               // 覆盖缺口只进文案（2026-11-19，fix9）：读数早在各自报告的 annotation.coverageGaps 里，这一发让
