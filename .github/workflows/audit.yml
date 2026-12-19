@@ -1331,7 +1331,7 @@ jobs:
             // ── 分流判据：恶意行为轴（设计文档 §2 / §4 / §13.5；用户 2026-10-21 拍的四条）────────────
             // 唯一决定上不上架的是「命中没命中上架拦截名单」，不是等级：命中 ⇒ block；名单外的一切
             // （含 root 模块正当功能本身那批 high）⇒ 由 audit/risk-rules.mjs 里那份 decide() 定处置，
-            // 而那份 decide() 同时还守着 update/unknown 与 fix8-E（撤销过）这两格 —— 换轴绕不过去。
+            // 而那份 decide() 同时还守着 update/unknown 这两格（2026-12 安全口径改造后撤销记录不再拦自动放行，只在 reason 点名）—— 换轴绕不过去。
             //
             // 判据只许有一份 ⇒ 这里 import 真实现，不在 YAML 里抄第二份 classifyMalice/decide。
             // 为什么不选「直接读报告里那格 decision」：scan.mjs 跑在 AI **之前**，那份 decision 的
@@ -1393,8 +1393,8 @@ jobs:
               basis:[...new Set(malices.flatMap((x)=>(Array.isArray(x.m.basis)?x.m.basis:[])))],
               reason:`${reports.length>1?`${reports.length} 份报告逐包判过，没有一份命中：`:""}${(malices[0]&&malices[0].m.reason)||"未命中上架拦截名单"}`,
             };
-            // fix8-E（撤销过执行类发现 ⇒ 机器不替它作证）在新轴上照旧生效：判据住在 decide() 的第三参里，
-            // 这里只按 scan.mjs 同一个口径把 revokedBundledRefs 汇成输入；多包汇总次数 ⇒ 只会更严不会更松。
+            // 撤销记录（revokedBundledRefs）仍按 scan.mjs 同一口径汇成 coverage 传给 decide()：
+            // 2026-12 安全口径改造后它不再拦自动放行，但会在 decision.reason 里点名被撤销的条目（透明不静默）。
             const revoked=reports.flatMap((x)=>(Array.isArray(x.r.revokedBundledRefs)?x.r.revokedBundledRefs:[]));
             // F-06：「读不到内容」的缺口编码（加密 / 不支持压缩方式 / 解压失败）进 blockingGaps 参与拦截；
             // 128KB 行级截断、元数据缺失等已知上限标注不进这一格（由 COVERAGE_BLOCKING_RULE_IDS 白名单收窄）。
@@ -1929,7 +1929,7 @@ jobs:
               pull_number: pr.number,
               state: 'closed',
             });
-            console.log(`已自动关闭 PR #${pr.number}（命中上架拦截名单 / 撤销过执行类发现 / 分不清首投更新）：拒因见 PR 评论，修好后可重新投稿`);
+            console.log(`已自动关闭 PR #${pr.number}（命中上架拦截名单 / 分不清首投更新）：拒因见 PR 评论，修好后可重新投稿`);
 
   # -------------------------------------------------------------------
   # 判定器自己先过检：跑仓库单测。
