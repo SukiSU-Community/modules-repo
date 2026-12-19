@@ -51,6 +51,7 @@ on:
       - 'json/modules.json'
       - 'json/repo-state.json'
       - 'scripts/build-index.mjs'
+      - 'scripts/auto-check.mjs'
       - 'scripts/publish-from-main.mjs'
       - 'scripts/auto-update.mjs'
       - 'scripts/verify-repos.mjs'
