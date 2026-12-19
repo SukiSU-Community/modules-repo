@@ -73,6 +73,9 @@ on:
         type: boolean
         required: false
         default: false
+      audit_run_id:
+        description: '审核流水线 run id（用于下载 module-audit-report 生成自动检查标签；留空会按 sha 反查 approve check）'
+        required: false
 
 # 串行：这个 job 写 main，两个并发 run 会互相踩索引文件与 pending 删除。
 # cancel-in-progress 必须是 false —— 中途取消会留下「runner 里已盖章、main 上未提交」的
@@ -86,6 +89,7 @@ permissions:
   # 留着 write 等于揣着一把用不上的钥匙。
   contents: read
   checks: read         # 取 approve 的结论
+  actions: read        # 下载审核 run 的 module-audit-report artifact（生成自动检查标签）
   pull-requests: write # 合并索引 PR + 把结果贴回 PR
 
 jobs:
@@ -113,8 +117,11 @@ jobs:
         env:
           FORCE_PREFIX: ${{ vars.MODULE_REPO_PREFIX || '' }}
           INPUT_SHA: ${{ github.event.inputs.sha }}
+          INPUT_AUDIT_RUN_ID: ${{ github.event.inputs.audit_run_id }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
           PUSHED_SHA: ${{ github.event.after }}
           HEAD_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           PREFIX="$FORCE_PREFIX"
@@ -132,6 +139,18 @@ jobs:
           git cat-file -e "${SHA}^{commit}" || { echo "::error::${SHA} 不在这个仓库里"; exit 1; }
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
+          # 找这次合并对应审核 run 的 id：workflow_run / 显式 dispatch 会直接给；
+          # push（人工合并）没给，就沿着 commit 上的 approve check 的 details_url 反查。
+          # 只当纯数字串用，拿不到就留空（自动检查标签会缺失，但不影响盖章主流程）。
+          AUDIT_RUN_ID="${INPUT_AUDIT_RUN_ID:-${WORKFLOW_RUN_ID:-}}"
+          if [ -z "$AUDIT_RUN_ID" ]; then
+            AUDIT_RUN_ID="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" --paginate \
+              --jq '.check_runs[] | select(.name=="approve" and .conclusion=="success") | .details_url' 2>/dev/null \
+              | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' | tail -n 1 || true)"
+          fi
+          AUDIT_RUN_ID="${AUDIT_RUN_ID//[^0-9]/}"
+          echo "audit_run_id=$AUDIT_RUN_ID" >> "$GITHUB_OUTPUT"
+
           # 只认定「这一个提交带进 main 的、此刻仍然存在的 pending 文件」。
           # 两个限制都是有意的：
           #  * --diff-filter=ACMR 排除删除 —— 索引消费掉 pending 的那次提交全是删除，
@@ -143,6 +162,22 @@ jobs:
           echo "changed_count=$(grep -c . changed.txt || true)" >> "$GITHUB_OUTPUT"
           echo "本次提交带入/改动的 pending 文件："
           cat changed.txt
+
+      - name: 下载审核报告（生成自动检查标签）
+        # 失败不拦索引重建：标签只是给用户看的参考，缺了就不显示，不能因此卡住上架。
+        if: steps.layout.outputs.changed_count != '0' && steps.layout.outputs.audit_run_id != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIT_RUN_ID: ${{ steps.layout.outputs.audit_run_id }}
+        run: |
+          set -euo pipefail
+          rm -rf audit-artifact
+          mkdir -p audit-artifact
+          gh run download "$AUDIT_RUN_ID" --repo "$GITHUB_REPOSITORY" -n module-audit-report -D audit-artifact
+          echo "自动检查摘要来源（audit run ${AUDIT_RUN_ID}）："
+          find audit-artifact -maxdepth 2 -type f | head -n 20
 
       - name: 盖章（回查 approve 的结论）
         id: stamp
@@ -174,6 +209,10 @@ jobs:
             while IFS= read -r p; do
               [ -n "$p" ] && ARGS+=(--changed "$p")
             done < changed.txt
+          fi
+          # 把下载下来的审核报告交给盖章脚本：它只信报告 JSON，算出的标签随章写进条目。
+          if [ -d audit-artifact ]; then
+            ARGS+=(--audit-dir audit-artifact)
           fi
           if [ "${DRY:-}" = "true" ]; then ARGS+=(--dry-run); fi
           node "$SCRIPTS_DIR/publish-from-main.mjs" "${ARGS[@]}"

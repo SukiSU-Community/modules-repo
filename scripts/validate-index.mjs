@@ -27,6 +27,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { normalizeAuthorCoolapkUrl, normalizeAuthorGithubUrl } from './lib/author-links.mjs';
+import { normalizeAutoCheck } from './auto-check.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..');
@@ -115,6 +116,16 @@ export function validateIndex(doc) {
       const uj = m.updateJson;
       if (typeof uj !== 'string' || uj.trim() === '' || uj.length > 2048 || !/^https?:\/\//i.test(uj.trim())) {
         push(`${at} updateJson 必须是 http(s) 绝对地址（≤2048；没有就省略这个键）`);
+      }
+    }
+
+    // ── 自动检查摘要（autoCheck）────────────────────────────────────────────
+    // 可选：旧模块没有它正常；出现就必须是 normalizeAutoCheck 归一化后的形状
+    // （schema / risk / features 排序 / counts 四项非负整数 / checkedAt 正整数毫秒）。
+    if (hasOwn(m, 'autoCheck')) {
+      const clean = normalizeAutoCheck(m.autoCheck);
+      if (!clean || JSON.stringify(clean) !== JSON.stringify(m.autoCheck)) {
+        push(`${at} autoCheck 不是归一化后的自动检查摘要（应由 scripts/auto-check.mjs 生成）`);
       }
     }
 

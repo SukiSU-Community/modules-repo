@@ -2429,6 +2429,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_SHA: ${{ steps.merge.outputs.merge_sha }}
+          AUDIT_RUN_ID: ${{ github.run_id }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -uo pipefail
@@ -2436,6 +2437,8 @@ jobs:
           # 带上合并产生的那个 sha：index.yml 用它认定「本次提交带进 main 的 pending」。
           # 没带上时它退到本次 dispatch 的 ref 的 head，也就是同一个合并提交。
           if [ -n "${MERGE_SHA:-}" ]; then ARGS+=(-f "sha=${MERGE_SHA}"); fi
+          # 带上本次审核 run id：index.yml 据此下载 module-audit-report 生成自动检查标签。
+          if [ -n "${AUDIT_RUN_ID:-}" ]; then ARGS+=(-f "audit_run_id=${AUDIT_RUN_ID}"); fi
           for i in 1 2 3; do
             if gh workflow run index.yml "${ARGS[@]}"; then
               echo "已 dispatch Rebuild Index From Main（sha=${MERGE_SHA:-main 的当前 head}）—— 索引重建不再依赖本次审核 run 的结论。"
@@ -2445,7 +2448,7 @@ jobs:
             sleep 5
           done
           echo "::warning::索引重建没能自动触发（gh workflow run 三次都失败）。索引此刻不会重建，人工兜底："
-          echo "::warning::gh workflow run index.yml -R ${GITHUB_REPOSITORY} -f sha=${MERGE_SHA:-<这次合并的提交>}"
+          echo "::warning::gh workflow run index.yml -R ${GITHUB_REPOSITORY} -f sha=${MERGE_SHA:-<这次合并的提交>} -f audit_run_id=${AUDIT_RUN_ID:-<这次审核 run id>}"
           exit 0
       - name: 告知合并结果
         # 这一步是**通知**，不是判据：它写的只是 PR 上的一条评论。评论失败不该把整条链判红 ——
