@@ -1738,7 +1738,7 @@ jobs:
             const head = `- 本 PR 内投稿数：**${COUNT}**\n`
               + `- 模块 id：\`${inert(idsCap.text)}\`${moreNote(idsCap.hidden, '个')}\n`;
             const verdict = (risk, riskNote, changeType) => head
-              + `- 风险等级：**${risk}**${riskNote}\n`
+              + `- 静态标注等级（只表示扫出的提示数量，不等于上架结论）：**${risk}**${riskNote}\n`
               + `- 变更类型：**${changeType}**\n`
               + `- 处置：**\`${process.env.ACTION}\`** / 标签 \`${process.env.LABEL}\`\n`
               + `- 依据：${inert(reasonsCap.text)}${moreNote(reasonsCap.hidden, '条')}\n`
@@ -1972,7 +1972,7 @@ jobs:
                 tech += '\n⛔ 未命中放行判据，本 PR 不会合入。拒因见上面「依据」那一行（逐条列出）。\n'
                   + '改好之后可以**重新投稿**：这一条 PR 会被自动关闭，新投稿开一条新的即可，不需要在这里等谁回复。\n';
               } else if (process.env.DISPOSITION === 'clear') {
-                tech += `\n✅ 静态扫描未发现风险且每份投稿都是首次收录，已自动合入索引。\n`;
+                tech += `\n✅ 未命中上架拦截名单，且每份投稿都是首次收录，已自动合入索引。\n`;
               } else if (process.env.DISPOSITION === 'hit') {
                 // 「命中」不改退出码（disposition-check.mjs:132-135 那条设计：红会把报告与标签一起带走），
                 // 所以这一发的 audit 作业是绿的、分流写的确实是 auto-approve，红的是 approve（audit.yml 的
