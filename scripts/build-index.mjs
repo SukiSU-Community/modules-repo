@@ -34,7 +34,7 @@ import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_DISPOSITIONS_FILE, filterVersions, isModuleLevel, loadDispositions, matchAny } from './dispositions.mjs';
 import { normalizeAuthorCoolapkUrl, normalizeAuthorGithubUrl } from './lib/author-links.mjs';
-import { normalizeAutoCheck } from './auto-check.mjs';
+import { normalizeAutoCheck, normalizeAutoCheckBackfill } from './auto-check.mjs';
 
 // 作者主页的两条判据放在 lib 里，与 validate-index.mjs 共用同一份实现（契约 §5.1 / §5.4）：
 // 「生产端这么归一、校验端这么验」必须是同一句话，抄两份必然漂。
@@ -49,6 +49,9 @@ export const CONFLICT_FILE = path.join(REPO_ROOT, 'conflicts.json');
 export const DISPOSITIONS_FILE = path.join(REPO_ROOT, DEFAULT_DISPOSITIONS_FILE);
 /** 每日复验结论（可选输入，由 verify-repos 那条流水线产出；文件不存在 = 没有这份状态）。 */
 export const REPO_STATE_FILE = path.join(REPO_ROOT, 'json', 'repo-state.json');
+/** 旧模块的自动检查回填（唯一来源是历史审核报告；只在新投稿没带 autoCheck 时兜底）。 */
+export const AUTO_CHECK_BACKFILL_FILE = path.join(REPO_ROOT, 'json', 'auto-check-backfill.json');
+export const AUTO_CHECK_BACKFILL_REL = 'json/auto-check-backfill.json';
 
 const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 /** `sha256:` + 64 位小写十六进制 —— 与 §3.3 digest 校验用的是同一个形状。 */
@@ -559,7 +562,7 @@ export function applyRepoState(modules, state) {
  *   `repoState` 是可选输入（`json/repo-state.json` 的内容），应用边界见 applyRepoState。
  * @returns {{index: object, conflicts: Array<object>, stats: object, fallbacks: Array<object>, blocked: Array<object>, repoStateChanged: Array<object>}}
  */
-export function buildIndex({ index, entries, dispositions = [], repoState = null }) {
+export function buildIndex({ index, entries, dispositions = [], repoState = null, autoCheckBackfill = null }) {
   const base = index && typeof index === 'object' && !Array.isArray(index) ? index : {};
   const out = {
     name: typeof base.name === 'string' ? base.name : 'SukiSU-Ultra Modules',
@@ -574,6 +577,7 @@ export function buildIndex({ index, entries, dispositions = [], repoState = null
     removedVersions: 0,  // 从既有索引里按台账抹掉的版本（下架生效的那一步）
     removedModules: 0,   // 版本被抹空后连模块一起移除
     repoStateApplied: 0, // 被复验状态改写的模块数（绿标撤下/重新贴上、许可证变化）
+    autoCheckBackfilled: 0, // 用历史审核报告回填 autoCheck 的模块数
   };
   // 被台账挡下的清单：CI 要把它贴回 PR / 写进日志，否则「为什么没进索引」无人可读。
   const blocked = [];
@@ -747,6 +751,22 @@ export function buildIndex({ index, entries, dispositions = [], repoState = null
   const stateChanged = applyRepoState(out.modules, repoState);
   stats.repoStateApplied = stateChanged.length;
 
+  // 旧模块回填：只补没有 autoCheck 的模块，且必须是该模块现有版本之一的历史审核摘要；
+  // 新投稿带来的 autoCheck 永远优先，回填绝不覆盖它（否则一次过期回填能把新标签降级）。
+  if (autoCheckBackfill && typeof autoCheckBackfill.get === 'function') {
+    for (const m of out.modules) {
+      if (m.autoCheck) continue;
+      const hits = (Array.isArray(m.versions) ? m.versions : [])
+        .map((v) => Number(v && v.versionCode))
+        .filter((n) => Number.isInteger(n) && autoCheckBackfill.has(`${m.id}@${n}`))
+        .sort((a, b) => b - a);
+      if (hits.length > 0) {
+        m.autoCheck = structuredClone(autoCheckBackfill.get(`${m.id}@${hits[0]}`));
+        stats.autoCheckBackfilled += 1;
+      }
+    }
+  }
+
   // 版本按 versionCode 降序，MMRL 客户端期望最新版在前。
   for (const m of out.modules) {
     m.versions.sort((a, b) => b.versionCode - a.versionCode);
@@ -842,6 +862,7 @@ export function parseArgs(argv) {
     indexFile: INDEX_FILE,
     dispositionsFile: DISPOSITIONS_FILE,
     repoStateFile: REPO_STATE_FILE,
+    autoCheckBackfillFile: AUTO_CHECK_BACKFILL_FILE,
     _: [],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -852,6 +873,7 @@ export function parseArgs(argv) {
     if (a === '--index' && i + 1 < argv.length) { opts.indexFile = path.resolve(argv[++i]); continue; }
     if (a === '--dispositions' && i + 1 < argv.length) { opts.dispositionsFile = path.resolve(argv[++i]); continue; }
     if (a === '--repo-state' && i + 1 < argv.length) { opts.repoStateFile = path.resolve(argv[++i]); continue; }
+    if (a === '--backfill' && i + 1 < argv.length) { opts.autoCheckBackfillFile = path.resolve(argv[++i]); continue; }
     opts._.push(a);
   }
   return opts;
@@ -893,6 +915,20 @@ export function main(argv = process.argv.slice(2)) {
     }
   }
 
+  // 自动检查回填是可选输入（没有文件 = 没有旧模块标签）；文件在但读不懂时停下来，
+  // 不能把坏回填当空回填继续，否则一次坏 JSON 会把旧模块的标签静默抹掉。
+  let autoCheckBackfill = new Map();
+  if (fs.existsSync(opts.autoCheckBackfillFile)) {
+    try {
+      autoCheckBackfill = normalizeAutoCheckBackfill(
+        JSON.parse(fs.readFileSync(opts.autoCheckBackfillFile, 'utf8'))
+      );
+    } catch (e) {
+      console.error(`[build-index] 自动检查回填文件读不懂，停止合并：${e.message}`);
+      return 3;
+    }
+  }
+
   const current = fs.existsSync(indexFile)
     ? JSON.parse(fs.readFileSync(indexFile, 'utf8'))
     : { name: 'SukiSU-Ultra Modules', lastUpdate: 0, modules: [] };
@@ -900,7 +936,8 @@ export function main(argv = process.argv.slice(2)) {
   const files = collectPendingFiles(pendingDir);
   const entries = [];
   for (const item of files) for (const e of item.entries) entries.push(e);
-  const { index, conflicts, stats, fallbacks, blocked, repoStateChanged } = buildIndex({ index: current, entries, dispositions, repoState });
+  const { index, conflicts, stats, fallbacks, blocked, repoStateChanged } =
+    buildIndex({ index: current, entries, dispositions, repoState, autoCheckBackfill });
 
   if (!opts.dryRun) {
     fs.mkdirSync(path.dirname(indexFile), { recursive: true });
@@ -984,9 +1021,9 @@ export function main(argv = process.argv.slice(2)) {
       `通过审核 ${stats.approved} / 未通过 ${stats.skipped} / 非法 ${stats.invalid} / 台账挡下 ${stats.blocked}；` +
       `新增模块 ${stats.addedModules}，追加版本 ${stats.addedVersions}，` +
       `台账抹掉版本 ${stats.removedVersions}（模块整条移除 ${stats.removedModules}），` +
-      `复验状态改写 ${stats.repoStateApplied}，冲突 ${stats.conflicts}`,
+      `复验状态改写 ${stats.repoStateApplied}，自动检查回填 ${stats.autoCheckBackfilled}，冲突 ${stats.conflicts}`,
   );
-  if (files.length === 0) {
+  if (files.length === 0 && stats.autoCheckBackfilled === 0 && stats.removedVersions === 0 && stats.repoStateApplied === 0) {
     console.log('[build-index] 没有待合并的 pending 条目，索引保持不变');
   }
 

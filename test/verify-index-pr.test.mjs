@@ -16,6 +16,9 @@ import {
 import { buildIndex, markApproved } from '../scripts/build-index.mjs';
 import { parseDispositions } from '../scripts/dispositions.mjs';
 import { SEAL_PENDING_BY } from '../scripts/revoke.mjs';
+import {
+  AUTO_CHECK_SCHEMA, AUTO_CHECK_BACKFILL_SCHEMA, normalizeAutoCheckBackfill,
+} from '../scripts/auto-check.mjs';
 
 // 契约 §1：`source` 与 `repoUrl` 至少一个，两个都没有的条目 build-index 直接判 invalid。
 // 夹具默认带一条酷安链接 —— 它不参与这里的任何断言，只是让条目合法。
@@ -64,6 +67,54 @@ test('repo-state 参与推导：base 上的复验结论会回贴进索引，不�
   // 同一份索引，不传 state 时必须红：证明 state 真的进了推导，而不是被忽略。
   const v2 = judgeIndexPr({ ...f, actualIndex: index, attest: okAttest });
   assert.equal(v2.ok, false);
+});
+
+test('旧模块自动检查回填：独立的回填 PR 可由推导放行；索引不匹配 / 混改都拒', () => {
+  const ac = {
+    schema: AUTO_CHECK_SCHEMA, risk: 'medium', features: ['network'],
+    counts: { high: 0, medium: 1, low: 0, info: 0 }, checkedAt: 1000,
+  };
+  const baseIndex = { name: 'SukiSU-Ultra Modules', lastUpdate: 1, modules: [P('old_mod', 1)] };
+  const backfill = normalizeAutoCheckBackfill({
+    schema: AUTO_CHECK_BACKFILL_SCHEMA,
+    entries: [{ id: 'old_mod', versionCode: 1, autoCheck: ac }],
+  });
+  const { index } = buildIndex({ index: baseIndex, entries: [], autoCheckBackfill: backfill });
+  assert.equal(index.modules[0].autoCheck.risk, 'medium');
+  const input = {
+    baseIndex, baseEntries: [], deletedPaths: [], touchedPaths: [],
+    actualIndex: index, backfillChanged: true, autoCheckBackfill: backfill,
+    changedPaths: ['json/modules.json', 'json/auto-check-backfill.json'],
+    attest: () => ({ ok: false, reason: '不应走到取证' }),
+  };
+  const goods = judgeIndexPr(input);
+  assert.equal(goods.ok, true, goods.reason);
+  assert.match(goods.reason, /回填/);
+
+  // 索引没带出回填结果 → 拒
+  const mismatch = judgeIndexPr({ ...input, actualIndex: baseIndex });
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.reason, /不一致/);
+
+  // 回填文件与处置台账混在同一 PR → 拒，要求拆开
+  const mixedLedger = judgeIndexPr({ ...input, ledgerChanged: true });
+  assert.equal(mixedLedger.ok, false);
+  assert.match(mixedLedger.reason, /拆成两条/);
+
+  // 回填文件与消费投稿混在同一 PR → 拒
+  const mixedPending = judgeIndexPr({ ...input, deletedPaths: ['pending/x.json'] });
+  assert.equal(mixedPending.ok, false);
+  assert.match(mixedPending.reason, /拆成两条/);
+
+  // 普通索引 PR（没改回填）夹带回填文件 → 拒
+  const f = fixture([P('mod_a')]);
+  const forged = judgeIndexPr({
+    ...f, changedPaths: ['json/modules.json', 'json/auto-check-backfill.json'],
+    attest: okAttest,
+  });
+  assert.equal(forged.ok, false);
+  assert.match(forged.reason, /除了索引还改了/);
+  assert.match(forged.reason, /auto-check-backfill/);
 });
 
 test('伪造一：改了索引但一个 pending 都没消费 → 拒（这就是手改索引）', () => {
@@ -213,6 +264,55 @@ test('真仓库：机器人按流程生成的索引 PR，判定为一致 → 退
     { log, token: 't', attest: () => ({ ok: true, by: 'ci:approve#o/rPR7@aaaaaaaaaaaa', pr: 7, headSha: 'a'.repeat(40) }) });
   assert.equal(rc, 0, allLogs(log));
   assert.match(log.out.join('\n'), /索引与推导一致/);
+});
+
+test('真仓库：回填 PR 由 build-index 生成索引后可通过 verify-index-pr，且坏回填必红', async () => {
+  const dir = gitFixture();
+  const ac = {
+    schema: AUTO_CHECK_SCHEMA, risk: 'medium', features: ['exec'],
+    counts: { high: 0, medium: 1, low: 0, info: 0 }, checkedAt: 1700000000000,
+  };
+  // main 上先有一个旧模块（没有 autoCheck），无待消费的批准条目
+  const indexPath = path.join(dir, 'json', 'modules.json');
+  fs.writeFileSync(indexPath, JSON.stringify({
+    name: 'SukiSU-Ultra Modules', lastUpdate: 0, modules: [P('old_mod', 1)],
+  }, null, 2) + '\n');
+  G(dir, 'add', '-A');
+  G(dir, 'commit', '-qm', 'seed old module');
+  G(dir, 'checkout', '-qb', 'backfill/old');
+  const backfillPath = path.join(dir, 'json', 'auto-check-backfill.json');
+  fs.writeFileSync(backfillPath, JSON.stringify({
+    schema: AUTO_CHECK_BACKFILL_SCHEMA,
+    entries: [{ id: 'old_mod', versionCode: 1, autoCheck: ac }],
+  }, null, 2) + '\n');
+  const scripts = path.resolve(import.meta.dirname, '../scripts');
+  execFileSync(process.execPath, [path.join(scripts, 'build-index.mjs'),
+    '--pending', 'pending', '--index', 'json/modules.json', '--backfill', 'json/auto-check-backfill.json'],
+  { cwd: dir, encoding: 'utf8' });
+  G(dir, 'add', '-A');
+  G(dir, 'commit', '-qm', 'chore(index): backfill auto-check for old modules');
+
+  const m = await V();
+  const log = quiet();
+  const rc = await m.main(['--base', 'main', '--head', 'HEAD', '--owner', 'o', '--repo', 'r', '--cwd', dir],
+    { log, token: 't', attest: () => ({ ok: true, by: 'x', at: 'y' }) });
+  assert.equal(rc, 0, allLogs(log));
+  assert.match(log.out.join('\n'), /回填/);
+  const written = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+  assert.equal(written.modules.find((x) => x.id === 'old_mod').autoCheck.risk, 'medium');
+
+  // 坏回填文件时 verify-index-pr 必须失败，不能当空回填继续
+  fs.writeFileSync(backfillPath, JSON.stringify({
+    schema: AUTO_CHECK_BACKFILL_SCHEMA,
+    entries: [{ id: 'old_mod', versionCode: 1, autoCheck: { ...ac, risk: 'unknown' } }],
+  }, null, 2) + '\n');
+  G(dir, 'add', '-A');
+  G(dir, 'commit', '-qm', 'break backfill');
+  const log2 = quiet();
+  const rc2 = await m.main(['--base', 'main', '--head', 'HEAD', '--owner', 'o', '--repo', 'r', '--cwd', dir],
+    { log: log2, token: 't', attest: () => ({ ok: true, by: 'x', at: 'y' }) });
+  assert.equal(rc2, 1, allLogs(log2));
+  assert.match(allLogs(log2), /不合格/);
 });
 
 test('真仓库：手改一个字段就判不一致 → 退出 1', async () => {
