@@ -54,7 +54,8 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
-import { buildIndex, markApproved, collectPendingFiles } from './build-index.mjs';
+import { buildIndex, markApproved, collectPendingFiles, AUTO_CHECK_BACKFILL_REL } from './build-index.mjs';
+import { normalizeAutoCheckBackfill } from './auto-check.mjs';
 import { findPrForCommit, assertMergeApproved, approvalBy } from './publish-from-main.mjs';
 import { DEFAULT_DISPOSITIONS_FILE, EVIDENCE_FILE_RE, parseDispositions } from './dispositions.mjs';
 // `by` 的形状只在写入端定义过一次（revoke.mjs 的 MACHINE_SEAL_RE）。CI 这一侧要复核同一条形状，
@@ -144,6 +145,7 @@ export function judgeIndexPr(input) {
     baseIndex, baseEntries = [], deletedPaths = [], touchedPaths = [], actualIndex, attest,
     dispositions = [], ledgerChanged = false, changedPaths = null, allowedPaths = ALLOWED_INDEX_PR_PATHS,
     headEvidence = null, seal = null, repoState = null,
+    autoCheckBackfill = null, backfillChanged = false,
   } = input;
   const fail = (reason, extra = {}) => ({ ok: false, reason, ...extra });
 
@@ -153,14 +155,23 @@ export function judgeIndexPr(input) {
       + `${touchedPaths.length > 3 ? ' 等' : ''}），不是纯索引重建，不按推导放行`);
   }
 
+  // 自动检查回填只能是独立的一次「旧模块标签回填」：和消费投稿/改台账混在一起会绕过
+  // 各自的批准判据（回填文件是人工生成的历史事实表，不参与投稿审核章）。
+  if (backfillChanged && (deletedPaths.length || ledgerChanged)) {
+    return fail('这个 PR 同时修改了自动检查回填文件（json/auto-check-backfill.json）与'
+      + (deletedPaths.length ? '投稿条目' : '处置台账') + '，请拆成两条：回填只改回填文件与索引');
+  }
+
   // 文件集白名单。没有这一条，「改了 scan.mjs 让所有包都判低风险 + 附一份忠实推导的索引」
   // 也会被判成合法重建并被 merge-index 自动合掉 —— 推导只比索引内容，看不见代码被动过。
   // 这是接台账时顺手补的：json/dispositions.json 一进允许列表，就必须把「除此之外不许碰」
   // 同时写死，否则允许列表会变成又一条自由通道。
   if (changedPaths) {
+    const allowed = new Set(allowedPaths);
+    if (backfillChanged) allowed.add(AUTO_CHECK_BACKFILL_REL);
     const evidence = changedPaths.filter(isEvidencePath);
     const outside = changedPaths.filter(
-      (p) => !allowedPaths.includes(p) && !(p === 'pending' || p.startsWith('pending/'))
+      (p) => !allowed.has(p) && !(p === 'pending' || p.startsWith('pending/'))
         // `evidence/**` 只在「这条 PR 同时改了处置台账」时算合法文件。证据是台账条目的附件：
         // 一份不挂在任何处置上的证据文件不进双签，而公示页会把里面的人当真的念给投稿者。
         && !(isEvidencePath(p) && ledgerChanged),
@@ -203,8 +214,8 @@ export function judgeIndexPr(input) {
     }
   }
 
-  if (!deletedPaths.length && !ledgerChanged) {
-    return fail('这个 PR 改了 json/modules.json 但既没消费 pending、也没改处置台账'
+  if (!deletedPaths.length && !ledgerChanged && !backfillChanged) {
+    return fail('这个 PR 改了 json/modules.json 但既没消费 pending、也没改处置台账或自动检查回填'
       + ' —— 索引不是推导出来的，是手改的');
   }
   // 一个 PR 只做一个决定：混着来会让「这批投稿被批准了」和「这些内容被下架了」
@@ -230,7 +241,7 @@ export function judgeIndexPr(input) {
     evidences.push({ path: p, ...a });
   }
 
-  const { index: expected } = buildIndex({ index: baseIndex, entries: approved, dispositions, repoState });
+  const { index: expected } = buildIndex({ index: baseIndex, entries: approved, dispositions, repoState, autoCheckBackfill });
   const diffs = diffIndexes(expected, actualIndex);
   if (diffs.length) {
     return fail('PR 里的索引与推导结果不一致：\n  - ' + diffs.join('\n  - '), { diffs, evidences });
@@ -248,6 +259,14 @@ export function judgeIndexPr(input) {
     }
   }
 
+  if (backfillChanged && !deletedPaths.length && !ledgerChanged) {
+    return {
+      ok: true,
+      reason: `索引与推导一致（旧模块自动检查回填：候选 ${autoCheckBackfill && typeof autoCheckBackfill.size === 'number' ? autoCheckBackfill.size : 0} 条）`,
+      evidences,
+      consumed: [],
+    };
+  }
   if (ledgerChanged && !deletedPaths.length) {
     return {
       ok: true,
@@ -713,6 +732,10 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     return 1;
   }
 
+  const backfillRaw = opts['backfill-file']
+    || path.join(path.dirname(String(opts['index-file'] || 'json/modules.json')), 'auto-check-backfill.json');
+  const backfillRel = path.relative(cwd, path.resolve(cwd, String(backfillRaw))).split(path.sep).join('/');
+
   // head 上 evidence/ 到底有哪些文件。列不出来（目录不存在时 git 也回成功且空）就按「没有」处理，
   // 但 git 本身失败必须红：那会让「引用了就得真在」这一判据静默不生效。
   let headEvidence = null;
@@ -724,6 +747,27 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     log.error('[verify-index-pr] ' + report.reason);
     writeReport();
     return 1;
+  }
+
+  // 旧模块自动检查回填：head 上的文件是推导输入之一；读不懂直接红，绝不按空回填放行。
+  const backfillChanged = changedPaths.includes(backfillRel);
+  const backfillRead = readJsonAt(cwd, headRef, backfillRel);
+  let autoCheckBackfill = new Map();
+  if (backfillRead.error) {
+    report.reason = `head 上的 ${backfillRel} 读不懂：${backfillRead.error}`;
+    log.error('[verify-index-pr] ' + report.reason);
+    writeReport();
+    return 1;
+  }
+  if (backfillRead.present) {
+    try {
+      autoCheckBackfill = normalizeAutoCheckBackfill(backfillRead.json);
+    } catch (e) {
+      report.reason = `head 上的 ${backfillRel} 不合格：${e.message}`;
+      log.error('[verify-index-pr] ' + report.reason);
+      writeReport();
+      return 1;
+    }
   }
 
   const attesters = new Map();
@@ -772,6 +816,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     baseIndex, baseEntries, deletedPaths, touchedPaths, actualIndex,
     attest: (p) => settled.get(p) || { ok: false, reason: '未取证' },
     dispositions, ledgerChanged, changedPaths, headEvidence, seal, repoState,
+    autoCheckBackfill, backfillChanged,
+    allowedPaths: backfillChanged ? [...ALLOWED_INDEX_PR_PATHS, backfillRel] : ALLOWED_INDEX_PR_PATHS,
   });
   report.ok = verdict.ok;
   report.reason = verdict.reason;
@@ -795,6 +841,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       : null,
   } : null;
   report.changedPaths = changedPaths;
+  report.backfill = { changed: backfillChanged, file: backfillRel, entries: autoCheckBackfill.size };
   report.evidences = (verdict.evidences || []).map((e) => ({ path: e.path, pr: e.pr, commitSha: e.commitSha, ok: e.ok, reason: e.reason }));
   for (const line of String(verdict.reason).split('\n')) (verdict.ok ? log.log : log.error).call(log, '[verify-index-pr] ' + line);
   writeReport();

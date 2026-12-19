@@ -14,6 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const AUTO_CHECK_SCHEMA = 'sukisu-auto-check-v1';
+export const AUTO_CHECK_BACKFILL_SCHEMA = 'sukisu-auto-check-backfill-v1';
 export const AUTO_CHECK_RISKS = ['low', 'medium', 'high'];
 export const AUTO_CHECK_FEATURES = [
   'network',   // 会联网
@@ -152,6 +153,54 @@ export function normalizeAutoCheck(raw) {
   }
   if (!Number.isInteger(raw.checkedAt) || raw.checkedAt <= 0) return null;
   return { schema: AUTO_CHECK_SCHEMA, risk: raw.risk, features, counts, checkedAt: raw.checkedAt };
+}
+
+/**
+ * 归一「旧模块自动检查回填文件」（json/auto-check-backfill.json）。
+ *
+ * 回填文件是历史模块的只读事实表：每条都必须带完整合法的 autoCheck，key 是 id@versionCode。
+ * 读不懂/重复 key 一律抛错（fail closed），不能让坏回填悄悄把旧标签擦掉或覆盖。
+ * 返回 Map<`${id}@${versionCode}`, autoCheck>，空文件也接受（没有回填）。
+ */
+export function normalizeAutoCheckBackfill(doc) {
+  const out = new Map();
+  if (doc == null) return out;
+  if (typeof doc !== 'object' || Array.isArray(doc)) throw new Error('回填文件顶层必须是对象');
+  if (doc.schema !== AUTO_CHECK_BACKFILL_SCHEMA) {
+    throw new Error(`回填文件 schema 必须是 ${AUTO_CHECK_BACKFILL_SCHEMA}`);
+  }
+  if (!Array.isArray(doc.entries)) throw new Error('回填文件 entries 必须是数组');
+  for (let i = 0; i < doc.entries.length; i++) {
+    const raw = doc.entries[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`entries[${i}] 不是对象`);
+    const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+    if (!id) throw new Error(`entries[${i}].id 为空`);
+    const versionCode = Number(raw.versionCode);
+    if (!Number.isInteger(versionCode) || versionCode < 0) {
+      throw new Error(`entries[${i}].versionCode 不是非负整数`);
+    }
+    const autoCheck = normalizeAutoCheck(raw.autoCheck);
+    if (!autoCheck) throw new Error(`entries[${i}].autoCheck 形状不合法`);
+    const key = `${id}@${versionCode}`;
+    if (out.has(key)) throw new Error(`回填文件有重复条目：${key}`);
+    out.set(key, autoCheck);
+  }
+  return out;
+}
+
+/** 把回填 Map 写回 JSON 形状（按 id、versionCode 降序稳定输出）。 */
+export function autoCheckBackfillDocument(entries) {
+  const list = [];
+  const pairs = entries instanceof Map ? [...entries.entries()] : [];
+  for (const [key, autoCheck] of pairs) {
+    const at = key.lastIndexOf('@');
+    const id = key.slice(0, at);
+    const versionCode = Number(key.slice(at + 1));
+    if (!id || !Number.isInteger(versionCode)) throw new Error(`回填 key 不合法：${key}`);
+    list.push({ id, versionCode, autoCheck: normalizeAutoCheck(autoCheck) || autoCheck });
+  }
+  list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : b.versionCode - a.versionCode));
+  return { schema: AUTO_CHECK_BACKFILL_SCHEMA, entries: list };
 }
 
 function findManifest(dir) {

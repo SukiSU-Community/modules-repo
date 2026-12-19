@@ -174,6 +174,45 @@ jobs:
             echo "[state-actor] repo-state 提交人 ${PR_AUTHOR} 命中白名单（${HIT}）。"
           fi
 
+      # 自动检查回填是「旧模块的标签事实表」，不是投稿内容；它不能由任意投稿账号改，
+      # 否则外部 PR 只要把旧模块的 high 改成 low、再配一份忠实推导的索引，就能洗白标签。
+      # 准入：仓库成员（OWNER/MEMBER/COLLABORATOR，事件载荷自带的亲属关系）或 vars.LEDGER_PR_ACTORS。
+      - name: 只允许白名单账号改自动检查回填
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_ASSOC: ${{ github.event.pull_request.author_association }}
+          ALLOW_MAINTAINERS: ${{ vars.LEDGER_PR_ACTORS || '' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qx 'json/auto-check-backfill.json'; then
+            if [ -z "${PR_AUTHOR:-}" ]; then
+              echo "::error::读不到这条 PR 的提交人（github.event.pull_request.user.login 为空）—— 自动检查回填准入判定 fail closed。"
+              exit 1
+            fi
+            ACTOR_LOW="$(printf '%s' "$PR_AUTHOR" | tr '[:upper:]' '[:lower:]')"
+            HIT=""
+            case "${PR_ASSOC:-}" in
+              OWNER|MEMBER|COLLABORATOR) HIT="仓库成员（${PR_ASSOC}）" ;;
+            esac
+            if [ -z "$HIT" ]; then
+              while IFS= read -r entry; do
+                entry="$(printf '%s' "$entry" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+                [ -n "$entry" ] || continue
+                if [ "$entry" = "$ACTOR_LOW" ]; then HIT="$entry"; break; fi
+              done <<< "$(printf '%s' "${ALLOW_MAINTAINERS:-}" | tr ',' '\n')"
+            fi
+            if [ -z "$HIT" ]; then
+              echo "::error::json/auto-check-backfill.json 是旧模块自动检查标签的回填表，只能由仓库成员/维护者修改；外部 PR 改它不是人工审核范围。"
+              echo "::error::这条 PR 的提交人：${PR_AUTHOR}（author_association=${PR_ASSOC:-<空>}）"
+              exit 1
+            fi
+            echo "[backfill-actor] auto-check-backfill 提交人 ${PR_AUTHOR} 命中白名单（${HIT}）。"
+          fi
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
