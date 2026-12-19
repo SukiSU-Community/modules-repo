@@ -398,8 +398,13 @@ jobs:
       # 只要盖章这一步没成功（failure / cancelled 都算），本 run 就标红：
       # 只认 failure 会漏掉 cancelled（runner 中断 / 被取消）那一档，结果是「索引没重建、
       # run 看起来不是失败」。下游 build/validate/openpr 的闸同样只认 success。
+      #
+      # 例外：本次认定的提交根本没带入 pending（changed_count == 0）时，盖章步骤本来就被
+      # 上面的 if 跳过 —— 那是「没有要盖的章」，不是「该盖而被拒」。workflow_run 会在每一次
+      # 审核成功的 run 之后触发本 workflow（包括只改 workflow/脚本的维护 PR），push 到 main
+      # 也一样会进来，不排除这一格的话每次都会标红一个「未获批准」的假失败。
       - name: 未获批准时让本 run 红
-        if: steps.stamp.outcome != 'success'
+        if: steps.stamp.outcome != 'success' && steps.layout.outputs.changed_count != '0'
         shell: bash
         run: |
           echo "::error::publish-from-main 拒绝盖章（stamp 结局：${{ steps.stamp.outcome }}）：原因见上一步与 PR 上的说明。"
