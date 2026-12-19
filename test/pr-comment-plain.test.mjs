@@ -159,7 +159,7 @@ test('通过评论：先给通俗结论 + 源码核对信息，内部术语收�
   assert.ok(plain.includes('大文件超过读取上限'));
   assert.ok(!/auto-approve|风险等级|HIGH/.test(plain), '人话摘要里不应直接出现内部术语/等级词');
   assert.ok(body.includes('<summary>技术读数'));
-  assert.ok(body.includes('- 风险等级：**HIGH**'));
+  assert.ok(body.includes('- 静态标注等级（只表示扫出的提示数量，不等于上架结论）：**HIGH**'));
   assert.ok(body.includes('<details><summary>静态报告 · zygisk_lsposed-7982.zip</summary>'));
   assert.ok(body.includes('<details><summary>AI 安全员 · zygisk_lsposed-7982.zip</summary>'));
 });
