@@ -34,6 +34,7 @@ import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_DISPOSITIONS_FILE, filterVersions, isModuleLevel, loadDispositions, matchAny } from './dispositions.mjs';
 import { normalizeAuthorCoolapkUrl, normalizeAuthorGithubUrl } from './lib/author-links.mjs';
+import { normalizeAutoCheck } from './auto-check.mjs';
 
 // 作者主页的两条判据放在 lib 里，与 validate-index.mjs 共用同一份实现（契约 §5.1 / §5.4）：
 // 「生产端这么归一、校验端这么验」必须是同一句话，抄两份必然漂。
@@ -431,6 +432,14 @@ export function normalizeEntry(raw, source = '<memory>') {
   // 不说明这条模块有问题 —— 与 repoUrl 的「整条拒」是两种相反方向的取舍，各有各的理由。
   const updateJson = normalizeUpdateJson(raw.updateJson);
 
+  // ── 自动检查摘要（机器从审核报告算出，随盖章写进 pending）────────────────────
+  // 形状不对就整条拒：它只在索引侧由可信脚本生成，如果出现读不懂的值，说明上游出 bug
+  // 或被投稿正文塞了假字段；静默丢掉会掩盖问题，照单收下就是给假标签背书。
+  const autoCheck = normalizeAutoCheck(raw.autoCheck);
+  if (raw.autoCheck !== undefined && raw.autoCheck !== null && !autoCheck) {
+    return fail('autoCheck 形状不合法（只接受 scripts/auto-check.mjs 生成的摘要）');
+  }
+
   // `coolapkUid` 进索引就是**公开**的，这一点已由 GOVERNANCE 第 6 节明确授权（条目公开
   // 出处 / 上传者昵称 / 上传者 UID / 提交时间 四格），第 9 节第 2 条同时写清了它的边界：
   // 「某个 moduleId 属于哪个 UID」这张映射随索引公开是可接受的（追责方向与公示页按 uid
@@ -455,6 +464,7 @@ export function normalizeEntry(raw, source = '<memory>') {
       // 仓库四格 + 自更新地址：都是**可选**，且只写有值的键（App 用「键在不在」判断绿标）。
       ...(repoUrl ? { repoUrl, repoVerified, repoCheckedAt, ...(repoLicense ? { repoLicense } : {}) } : {}),
       ...(updateJson ? { updateJson } : {}),
+      ...(autoCheck ? { autoCheck } : {}),
       versions,
       // `verified` 恒等于投稿者自己在 pending JSON 里填的那个布尔，**不是**「复核过」的标记：
       // 本站没有「人工复核通过后置 true」这一档（见 GOVERNANCE 第 1 节），没有谁有权把它置真。
@@ -661,6 +671,9 @@ export function buildIndex({ index, entries, dispositions = [], repoState = null
     // `updateJson` 有值才覆盖（空 = module.prop 里没写，不代表作者要删掉这个地址）；
     // 真要删，得走一次显式的人工改动 —— §8 明确「不自动改 updateJson」。
     if (entry.updateJson) existing.updateJson = entry.updateJson;
+    // 自动检查摘要随新版本审核更新；这次没拿到新摘要（比如 artifact 下载失败）就保留旧的，
+    // 避免把已经展示给用户的标签整块擦掉。旧摘要的检查时间会如实留在 checkedAt 里。
+    if (entry.autoCheck) existing.autoCheck = structuredClone(entry.autoCheck);
     if (!existing.source && entry.source) existing.source = entry.source;
 
     for (const v of entry.versions) {

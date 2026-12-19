@@ -29,6 +29,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 import { collectPendingFiles, markApproved, isApproved } from './build-index.mjs';
+import { loadAutoCheckIndex, normalizeAutoCheck, pickAutoCheckForEntry } from './auto-check.mjs';
 
 /**
  * 必须通过的 check 名。这个名字就是 audit.yml 里那个 job 的 `name:` ——
@@ -124,14 +125,20 @@ export function approvalVerifyHint({ owner, repo, evidence } = {}) {
  * 给一个 pending 条目盖章（走 build-index 的 markApproved，契约只有一处定义）。
  * 已经 approved 的条目原样返回，避免每次重跑都改 `at` 造成无意义 diff。
  */
-export function stampEntry(entry, { owner, repo, evidence, now = () => new Date().toISOString(), risk }) {
+export function stampEntry(entry, { owner, repo, evidence, now = () => new Date().toISOString(), risk, autoCheck }) {
   if (isApproved(entry)) return { entry, stamped: false };
   const by = approvalBy({ owner, repo, evidence });
   const meta = { by, at: now() };
   if (risk) meta.risk = risk;
   // 把复验路径留在章里：以后有人问「凭什么」，不用回去翻 workflow 日志。
   meta.verify = approvalVerifyHint({ owner, repo, evidence });
-  return { entry: markApproved(entry, meta), stamped: true };
+  const out = markApproved(entry, meta);
+  // autoCheck 必须由主分支从审核报告现算后传入；先清掉投稿正文里可能带的同名字段，
+  // 避免没下载到审核报告时把投稿者自填的值带进索引。
+  delete out.autoCheck;
+  const cleanAutoCheck = normalizeAutoCheck(autoCheck);
+  if (cleanAutoCheck) out.autoCheck = cleanAutoCheck;
+  return { entry: out, stamped: true };
 }
 
 /**
@@ -140,7 +147,7 @@ export function stampEntry(entry, { owner, repo, evidence, now = () => new Date(
  */
 export function stampPendingFile(
   file,
-  { owner, repo, evidence, onlyPaths = null, risk, log = console }
+  { owner, repo, evidence, onlyPaths = null, risk, autoCheckIndex = null, log = console }
 ) {
   const abs = path.resolve(file);
   if (!fs.existsSync(abs)) {
@@ -157,7 +164,8 @@ export function stampPendingFile(
 
   const targets = onlyPaths && !onlyPaths.includes(abs) ? [] : list;
   const stamped = targets.map((e) => {
-    const r = stampEntry(e, { owner, repo, evidence, risk });
+    const autoCheck = autoCheckIndex ? pickAutoCheckForEntry(autoCheckIndex, e) : null;
+    const r = stampEntry(e, { owner, repo, evidence, risk, autoCheck });
     if (r.stamped) {
       changed = true;
       if (e && e.id) ids.push(String(e.id));
@@ -254,8 +262,10 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   const log = deps.log || console;
   if (opts.help || !opts.pending || !opts.sha || !opts.owner || !opts.repo) {
     log.log(`用法: node publish-from-main.mjs --pending <dir> --sha <mainSha> --owner <o> --repo <r>
-       [--index <json>] [--changed <path> ...] [--main-branch main] [--report <file.json>] [--dry-run]
-   给「本次推送改动到的 pending 条目」盖审核章；章的证据是那 PR 上名为 approve 的 check 结论。`);
+       [--index <json>] [--changed <path> ...] [--main-branch main] [--report <file.json>]
+       [--audit-dir <下载下来的 module-audit-report 目录>] [--dry-run]
+   给「本次推送改动到的 pending 条目」盖审核章；章的证据是那 PR 上名为 approve 的 check 结论。
+   传了 --audit-dir 时，会从审核报告计算「自动检查」标签和参考风险一并写进条目。`);
     return opts.help ? 0 : 2;
   }
 
@@ -297,11 +307,19 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   log.log(`[publish-from-main] 批准证据成立（审核流水线）：${verdict.reason}`);
 
   let touched = 0;
+  let autoCheckIndex = null;
+  if (opts['audit-dir']) {
+    const auditDir = path.resolve(String(opts['audit-dir']));
+    autoCheckIndex = loadAutoCheckIndex(auditDir);
+    const summaryCount = Array.from(autoCheckIndex.values()).reduce((n, m) => n + m.size, 0);
+    log.log(`[publish-from-main] 自动检查摘要：从 ${path.basename(auditDir)} 读到 ${summaryCount} 条模块报告`);
+  }
   // collectPendingFiles 返回的是 { file, rel, entries }，不是路径字符串
   for (const rec of files) {
     const r = stampPendingFile(rec.file, {
       owner: opts.owner, repo: opts.repo, evidence: verdict.evidence,
-      onlyPaths: opts.changed.length ? opts.changed : null, risk: opts.risk, log,
+      onlyPaths: opts.changed.length ? opts.changed : null, risk: opts.risk,
+      autoCheckIndex, log,
     });
     if (r.changed) touched++;
     report.ids.push(...r.ids);
