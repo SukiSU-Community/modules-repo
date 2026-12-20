@@ -1381,12 +1381,9 @@ jobs:
             const rrHit=RR_CANDS.find((c)=>fs.existsSync(c));
             if (!rrHit) fail(`读不到上架拦截名单的判据实现（已尝试：${RR_CANDS.join(", ")}）：`
               + "拿不到 classifyMalice/decide 就不许定级，更不许「退化成按等级判」");
-            const { classifyMalice, decide, COVERAGE_BLOCKING_RULE_IDS } = await import(pathToFileURL(path.resolve(rrHit)).href);
+            const { classifyMalice, decide } = await import(pathToFileURL(path.resolve(rrHit)).href);
             if (typeof classifyMalice !== "function" || typeof decide !== "function") {
               fail(`${rrHit} 没同时导出 classifyMalice 与 decide：名单与处置不在我们 import 的那一份里`);
-            }
-            if (!Array.isArray(COVERAGE_BLOCKING_RULE_IDS)) {
-              fail(`${rrHit} 没有导出 COVERAGE_BLOCKING_RULE_IDS：「读不到内容」的缺口拦截信号接不上，不许定级`);
             }
             // 逐包判名单，取严在 YAML 这一层聚合（与 risk 取最严、changeTypeOf 同一层、同一口径）。
             // 两道 fail-closed，方向与本步其余闸一致（红 = 不放行，不是「按名单外处理」）：
@@ -1435,19 +1432,12 @@ jobs:
             // 撤销记录（revokedBundledRefs）仍按 scan.mjs 同一口径汇成 coverage 传给 decide()：
             // 2026-12 安全口径改造后它不再拦自动放行，但会在 decision.reason 里点名被撤销的条目（透明不静默）。
             const revoked=reports.flatMap((x)=>(Array.isArray(x.r.revokedBundledRefs)?x.r.revokedBundledRefs:[]));
-            // F-06：「读不到内容」的缺口编码（加密 / 不支持压缩方式 / 解压失败）进 blockingGaps 参与拦截；
-            // 128KB 行级截断、元数据缺失等已知上限标注不进这一格（由 COVERAGE_BLOCKING_RULE_IDS 白名单收窄）。
-            // 与 scan.mjs 单包路径同一口径：从静态 findings[].ruleId 筛白名单内的编码，去重后上报。
-            const blockingGapSet=new Set(COVERAGE_BLOCKING_RULE_IDS);
-            const blockingGaps=[...new Set(reports.flatMap((x)=>
-              (Array.isArray(x.r.findings)?x.r.findings:[]).map((f)=>f&&f.ruleId)
-            ).filter((c)=>typeof c==="string"&&blockingGapSet.has(c)))];
+            // 覆盖缺口只进文案（2026-12-20 统一口径）：危险行为没命中时，包内容读不全（加密 / 不支持
+            // 压缩方式 / 解压失败 / 嵌套容器未完全展开）也一律放行；读数早在各自报告的
+            // annotation.coverageGaps 里，这里逐包汇总以避免结论文案把它吞掉。
             const coverage={ revokedCount:revoked.length,
               revokedEntries:[...new Set(revoked.map((e)=>e&&e.resolvedEntry).filter((s)=>typeof s==="string"&&s))],
-              // 覆盖缺口只进文案（2026-11-19，fix9）：读数早在各自报告的 annotation.coverageGaps 里，这一发让
-              // 「逐包汇总之后」的结论文案也不许把它吞掉；判决仍只由名单 ∪ AI 恶意结论定（§3.2 ③）。
-              coverageGaps:[...new Set(reports.flatMap((x)=>(x.r.annotation&&Array.isArray(x.r.annotation.coverageGaps))?x.r.annotation.coverageGaps:[]))],
-              blockingGaps };
+              coverageGaps:[...new Set(reports.flatMap((x)=>(x.r.annotation&&Array.isArray(x.r.annotation.coverageGaps))?x.r.annotation.coverageGaps:[]))] };
             const d=decide(risk,changeType,coverage,malice);
             // 命中名单却给出非 block ⇒ 「取严」这一格在被改宽。红，不猜。
             if (malice.malicious && d.action!=="block") {
@@ -1839,7 +1829,7 @@ jobs:
               SELINUX_POLICY_RELAX: '会放松 SELinux 策略',
               SELINUX_TYPE_PERMISSIVE: '会把 SELinux 类型调成宽松模式',
               // 覆盖度提示
-              AUDIT_COVERAGE_TRUNCATED: '有大文件超过读取上限，只检查了前 128KB',
+              AUDIT_COVERAGE_TRUNCATED: '有文件或嵌套容器超出读取上限，只检查了前面部分',
               AUDIT_COVERAGE_METADATA: '部分条目的元数据没有读到',
               STRUCT_ENCRYPTED: '压缩包里有加密内容，扫描器读不到',
               STRUCT_RATIO: '单文件压缩比偏高',
@@ -1953,12 +1943,9 @@ jobs:
               plain.push('');
               const why = malicious
                 ? `命中了“上架拦截名单”${maliceNames.length ? `：${maliceNames.join('、')}` : ''}`
-                : (gapIds.some((g) => ['STRUCT_ENCRYPTED', 'STRUCT_UNSUPPORTED_METHOD', 'STRUCT_UNREADABLE'].includes(g))
-                  || /读不到|读不懂/.test(reasonsText))
-                  ? '包里有内容扫描器读不到（例如加密或不支持的压缩方式），没法确认安全'
-                  : /首次收录|变更类型/.test(reasonsText)
-                    ? '扫描器没法确认这是首次投稿还是版本更新'
-                    : `没有满足自动上架条件${reasonsCap.text ? `：${inert(reasonsCap.text)}` : ''}`;
+                : /首次收录|变更类型/.test(reasonsText)
+                  ? '扫描器没法确认这是首次投稿还是版本更新'
+                  : `没有满足自动上架条件${reasonsCap.text ? `：${inert(reasonsCap.text)}` : ''}`;
               plain.push(`原因：**${why}**。`);
             } else if (TRIAGE === 'failure') {
               plain.push('🛠️ **审核机器自己出故障了，不是你的模块有问题。**');
@@ -1984,7 +1971,7 @@ jobs:
               ? `- ❌ **危险行为拦截名单**：命中${maliceNames.length ? `（${maliceNames.join('、')}）` : ''}`
               : '- ✅ **危险行为拦截名单**：没有命中（这是决定能不能上架的主要一项）');
             if (gapIds.length) {
-              plain.push(`- ⚠️ **文件读取完整度**：有 ${gapIds.length} 类内容没完全读到（${listZh(gapIds, 6)}）；读不到不等于恶意，但需要看下方报告确认`);
+              plain.push(`- ⚠️ **文件读取完整度**：有 ${gapIds.length} 类内容没完全读到（${listZh(gapIds, 6)}）；读不到不等于恶意，按规则只在下方报告里标注，不影响上架`);
             } else {
               plain.push('- ✅ **文件读取完整度**：包里的文件都读到了并检查过');
             }
