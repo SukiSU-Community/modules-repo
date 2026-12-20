@@ -1,0 +1,11 @@
+{
+  "checkedAt": 1797759645335,
+  "modules": {
+    "zygisk_lsposed": {
+      "repoUrl": "https://github.com/LSPosed/LSPosed",
+      "repoVerified": true,
+      "repoCheckedAt": 1797759645335,
+      "updateJson": "https://lsposed.zip/update.json"
+    }
+  }
+}

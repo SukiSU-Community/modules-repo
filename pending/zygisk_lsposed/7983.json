@@ -1,0 +1,30 @@
+{
+  "id": "zygisk_lsposed",
+  "name": "LSPosed",
+  "author": "LSPosed Developers",
+  "description": "Another enhanced implementation of Xposed Framework. Supports Android 9 ~ 17. Requires Zygisk enabled.",
+  "versions": [
+    {
+      "version": "v2.2.3-log (7983)",
+      "versionCode": 7983,
+      "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/53d1c19ad299bfb1c8f4ade820450bfb39274e43ff41a9fcb5ff5bf5518c353f.zip",
+      "size": 6413403,
+      "time": 1797691861000,
+      "sha256": "53d1c19ad299bfb1c8f4ade820450bfb39274e43ff41a9fcb5ff5bf5518c353f",
+      "repoDigest": "sha256:53d1c19ad299bfb1c8f4ade820450bfb39274e43ff41a9fcb5ff5bf5518c353f",
+      "auto": true,
+      "autoVia": "repo",
+      "repoTag": "ci-7983"
+    }
+  ],
+  "repoUrl": "https://github.com/LSPosed/LSPosed",
+  "repoVerified": true,
+  "repoCheckedAt": 1797759645335,
+  "updateJson": "https://lsposed.zip/update.json",
+  "uploader": "彧祜",
+  "coolapkUid": "2781460",
+  "storage": "github-release-asset",
+  "releaseTag": "assets-v1",
+  "assetName": "53d1c19ad299bfb1c8f4ade820450bfb39274e43ff41a9fcb5ff5bf5518c353f.zip",
+  "submittedAt": "2026-12-20T09:40:45Z"
+}
