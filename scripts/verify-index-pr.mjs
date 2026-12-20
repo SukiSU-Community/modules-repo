@@ -76,6 +76,8 @@ export function isEvidencePath(p) {
  * 归一化到能逐字段比的状态。
  *
  * lastUpdate 是时间戳不是内容（build-index 每次都会动它），留着会让每次比对都失败；
+ * 版本上的 publishedAt 同理：它是 build-index 在「这一轮新增版本」时盖的上架时间戳，
+ * 两次运行的时刻必然不同，所以比对时一并剥掉（其余字段一个都不容忍差异）。
  * 模块顺序与版本顺序取决于遍历顺序，所以统一排序 —— 但字段本身一个都不容忍差异：
  * 少一个 name、多一个 version、verified 变了，都算「不是推导出来的」。
  */
@@ -84,7 +86,13 @@ export function normalizeIndex(doc) {
   const modules = (Array.isArray(d.modules) ? d.modules : []).map((m) => ({
     ...m,
     versions: Array.isArray(m && m.versions)
-      ? [...m.versions].sort((a, b) => Number(a?.versionCode) - Number(b?.versionCode))
+      ? m.versions
+          .map((v) => {
+            if (!v || typeof v !== 'object') return v;
+            const { publishedAt: _publishedAt, ...rest } = v;
+            return rest;
+          })
+          .sort((a, b) => Number(a?.versionCode) - Number(b?.versionCode))
       : [],
   })).sort((a, b) => String(a?.id).localeCompare(String(b?.id)));
   return { name: d.name ?? null, modules };

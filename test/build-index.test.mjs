@@ -1419,3 +1419,22 @@ test('作者主页 ⑤：validate-index 只认归一化后的形状（§5.4）',
     assert.match(errs, re, `手改出来的非规范值必须报出来：${fn.toString()}`);
   }
 });
+
+test('上架时间：CI 新增版本时写 publishedAt，已有版本不被覆盖（time 仍是提交时间）', () => {
+  const T1 = 1760000000000;
+  const T2 = 1760000005000;
+  const first = buildIndex({ index: emptyIndex, entries: [entry()], publishedAt: T1 }).index;
+  assert.equal(first.modules[0].versions[0].publishedAt, T1);
+  assert.equal(first.modules[0].versions[0].time, 1700000000000, 'time 语义不变，仍是提交时间');
+  assert.equal(validateIndex(first).ok, true);
+
+  const v2 = { version: 'v2.0.0', versionCode: 200, zipUrl: 'https://example.com/b.zip', size: 2048, time: 1700000100000, sha256: sha(2) };
+  const second = buildIndex({
+    index: first,
+    entries: [entry({ versions: [v2] })],
+    publishedAt: T2,
+  }).index;
+  const versions = second.modules[0].versions;
+  assert.equal(versions.find((v) => v.versionCode === 100).publishedAt, T1, '旧版本的上架时间不许被后来的重建改写');
+  assert.equal(versions.find((v) => v.versionCode === 200).publishedAt, T2, '这一轮新增的版本才盖上架时间');
+});

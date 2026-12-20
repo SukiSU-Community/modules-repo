@@ -562,8 +562,26 @@ export function applyRepoState(modules, state) {
  *   `repoState` 是可选输入（`json/repo-state.json` 的内容），应用边界见 applyRepoState。
  * @returns {{index: object, conflicts: Array<object>, stats: object, fallbacks: Array<object>, blocked: Array<object>, repoStateChanged: Array<object>}}
  */
-export function buildIndex({ index, entries, dispositions = [], repoState = null, autoCheckBackfill = null }) {
+export function buildIndex({ index, entries, dispositions = [], repoState = null, autoCheckBackfill = null, publishedAt = 0 }) {
   const base = index && typeof index === 'object' && !Array.isArray(index) ? index : {};
+  /**
+   * 新版本进入索引的「上架时间」戳：只在这一轮确实新增版本时写到该版本的 `publishedAt` 上。
+   *
+   * 为什么不复用版本里的 `time`：`time` 来自 pending，语义是作者提交这一版的时间（Worker 的
+   * buildPendingJson 写的就是 submittedAt）。以前收录进度直接拿 `versions[0].time` 当
+   * publishedAt，界面上「已提交」和「已收录」就显示成同一刻了。于是这里单独记一格真实的上架时间。
+   *
+   * 由 CLI（index.yml / revoke.mjs 子进程）传入当前时间；verify-index-pr.mjs 的 derive
+   * 重算只用于判「内容是否可由 base 推导」，normalizeIndex 会把 publishedAt 当作
+   * 时间戳忽略（与顶层 lastUpdate 同一口径），所以这里的时间戳不会让 derive 误判红。
+   */
+  const stamp = Number.isFinite(publishedAt) && publishedAt > 0 ? Math.floor(publishedAt) : 0;
+  const withPublishedAt = (v) => {
+    const copy = structuredClone(v);
+    const cur = Number(copy.publishedAt);
+    if (stamp > 0 && !(Number.isFinite(cur) && cur > 0)) copy.publishedAt = stamp;
+    return copy;
+  };
   const out = {
     name: typeof base.name === 'string' ? base.name : 'SukiSU-Ultra Modules',
     lastUpdate: typeof base.lastUpdate === 'number' ? base.lastUpdate : 0,
@@ -633,7 +651,9 @@ export function buildIndex({ index, entries, dispositions = [], repoState = null
 
     const existing = byId.get(entry.id);
     if (!existing) {
-      out.modules.push(structuredClone(entry));
+      const fresh = structuredClone(entry);
+      fresh.versions = (Array.isArray(fresh.versions) ? fresh.versions : []).map(withPublishedAt);
+      out.modules.push(fresh);
       byId.set(entry.id, out.modules[out.modules.length - 1]);
       stats.addedModules += 1;
       stats.addedVersions += entry.versions.length;
@@ -683,7 +703,7 @@ export function buildIndex({ index, entries, dispositions = [], repoState = null
     for (const v of entry.versions) {
       const hit = existing.versions.find((x) => x.versionCode === v.versionCode);
       if (!hit) {
-        existing.versions.push(structuredClone(v));
+        existing.versions.push(withPublishedAt(v));
         stats.addedVersions += 1;
         continue;
       }
@@ -937,7 +957,7 @@ export function main(argv = process.argv.slice(2)) {
   const entries = [];
   for (const item of files) for (const e of item.entries) entries.push(e);
   const { index, conflicts, stats, fallbacks, blocked, repoStateChanged } =
-    buildIndex({ index: current, entries, dispositions, repoState, autoCheckBackfill });
+    buildIndex({ index: current, entries, dispositions, repoState, autoCheckBackfill, publishedAt: Date.now() });
 
   if (!opts.dryRun) {
     fs.mkdirSync(path.dirname(indexFile), { recursive: true });
