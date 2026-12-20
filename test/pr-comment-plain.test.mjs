@@ -156,7 +156,7 @@ test('通过评论：先给通俗结论 + 源码核对信息，内部术语收�
   assert.ok(plain.includes('共 16 条'));
   assert.ok(plain.includes('高 16 / 中 0 / 低 0 / 信息 0'));
   assert.ok(plain.includes('不等于恶意'));
-  assert.ok(plain.includes('大文件超过读取上限'));
+  assert.ok(plain.includes('超出读取上限，只检查了前面部分'));
   assert.ok(!/auto-approve|风险等级|HIGH/.test(plain), '人话摘要里不应直接出现内部术语/等级词');
   assert.ok(body.includes('<summary>技术读数'));
   assert.ok(body.includes('- 静态标注等级（只表示扫出的提示数量，不等于上架结论）：**HIGH**'));
