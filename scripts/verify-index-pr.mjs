@@ -148,6 +148,45 @@ export function diffIndexes(expected, actual) {
  *   repoState?: object|null, // base（main）上的 json/repo-state.json；索引 PR 自己不许改它
  * }} input
  */
+/**
+ * 这个 PR 是不是**只**动了 versions[].publishedAt（上架时间戳）？
+ *
+ * publishedAt 是上架时间元数据，不参与「这一版装什么/能不能装」的任何判定，derive 比内容时
+ * 也把它当时间戳忽略（见 normalizeIndex）。历史索引（本字段引入前上架的版本）没有它，
+ * 回填时 PR 只会改这一格 + 顶层 lastUpdate，既没有 pending 可消费也没有台账/回填文件可动。
+ * 这里给它开一条**极窄**的路：
+ *   - 剥掉 publishedAt 与 lastUpdate 后，head 索引必须与 base 索引逐字段一致；
+ *   - 新增/改动的 publishedAt 必须是正数有限毫秒时间戳；
+ *   - 不允许把已有的 publishedAt 删掉。
+ * 任何其它字段（sha256/version/time/repoTag…）差一个字节都不算，仍走原来的拒绝分支。
+ */
+export function publishedAtBackfillOnly(baseIndex, actualIndex) {
+  if (stableStringify(normalizeIndex(baseIndex)) !== stableStringify(normalizeIndex(actualIndex))) return false;
+  const baseByKey = new Map();
+  for (const m of Array.isArray(baseIndex?.modules) ? baseIndex.modules : []) {
+    for (const v of Array.isArray(m?.versions) ? m.versions : []) {
+      baseByKey.set(`${m.id}@${v?.versionCode}`, v?.publishedAt);
+    }
+  }
+  let changed = false;
+  const seen = new Set();
+  for (const m of Array.isArray(actualIndex?.modules) ? actualIndex.modules : []) {
+    for (const v of Array.isArray(m?.versions) ? m.versions : []) {
+      const key = `${m.id}@${v?.versionCode}`;
+      seen.add(key);
+      const prev = baseByKey.get(key);
+      const hasNext = Object.prototype.hasOwnProperty.call(v || {}, 'publishedAt');
+      if (prev !== undefined && !hasNext) return false; // 不许把已有的上架时间删掉
+      if (!hasNext) continue;
+      const next = v.publishedAt;
+      if (typeof next !== 'number' || !Number.isFinite(next) || next <= 0) return false;
+      if (prev !== next) changed = true;
+    }
+  }
+  for (const key of baseByKey.keys()) if (!seen.has(key)) return false;
+  return changed;
+}
+
 export function judgeIndexPr(input) {
   const {
     baseIndex, baseEntries = [], deletedPaths = [], touchedPaths = [], actualIndex, attest,
@@ -222,9 +261,11 @@ export function judgeIndexPr(input) {
     }
   }
 
-  if (!deletedPaths.length && !ledgerChanged && !backfillChanged) {
+  const publishedAtBackfill = !deletedPaths.length && !ledgerChanged && !backfillChanged
+    && publishedAtBackfillOnly(baseIndex, actualIndex);
+  if (!deletedPaths.length && !ledgerChanged && !backfillChanged && !publishedAtBackfill) {
     return fail('这个 PR 改了 json/modules.json 但既没消费 pending、也没改处置台账或自动检查回填'
-      + ' —— 索引不是推导出来的，是手改的');
+      + '（也不是纯 publishedAt 上架时间回填）—— 索引不是推导出来的，是手改的');
   }
   // 一个 PR 只做一个决定：混着来会让「这批投稿被批准了」和「这些内容被下架了」
   // 在同一个批准结论里，事后无从分别复核。
@@ -267,6 +308,14 @@ export function judgeIndexPr(input) {
     }
   }
 
+  if (publishedAtBackfill) {
+    return {
+      ok: true,
+      reason: '索引与推导一致（仅回填 versions[].publishedAt 上架时间戳，其余字段逐字段未动）',
+      evidences,
+      consumed: [],
+    };
+  }
   if (backfillChanged && !deletedPaths.length && !ledgerChanged) {
     return {
       ok: true,
