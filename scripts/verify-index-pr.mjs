@@ -49,13 +49,16 @@
  * 只用 node: 内置模块（本仓库硬性约束）。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 import { buildIndex, markApproved, collectPendingFiles, AUTO_CHECK_BACKFILL_REL } from './build-index.mjs';
-import { normalizeAutoCheckBackfill } from './auto-check.mjs';
+import {
+  normalizeAutoCheckBackfill, normalizeAutoCheck, loadAutoCheckIndex, pickAutoCheckForEntry,
+} from './auto-check.mjs';
 import { findPrForCommit, assertMergeApproved, approvalBy } from './publish-from-main.mjs';
 import { DEFAULT_DISPOSITIONS_FILE, EVIDENCE_FILE_RE, parseDispositions } from './dispositions.mjs';
 // `by` 的形状只在写入端定义过一次（revoke.mjs 的 MACHINE_SEAL_RE）。CI 这一侧要复核同一条形状，
@@ -192,7 +195,7 @@ export function judgeIndexPr(input) {
     baseIndex, baseEntries = [], deletedPaths = [], touchedPaths = [], actualIndex, attest,
     dispositions = [], ledgerChanged = false, changedPaths = null, allowedPaths = ALLOWED_INDEX_PR_PATHS,
     headEvidence = null, seal = null, repoState = null,
-    autoCheckBackfill = null, backfillChanged = false,
+    autoCheckBackfill = null, backfillChanged = false, autoChecks = null,
   } = input;
   const fail = (reason, extra = {}) => ({ ok: false, reason, ...extra });
 
@@ -274,6 +277,7 @@ export function judgeIndexPr(input) {
   }
 
   const byPath = new Map(baseEntries.map((e) => [e.path, e.entry]));
+  const trustedAutoChecks = autoChecks instanceof Map ? autoChecks : null;
   const approved = [];
   const evidences = [];
   for (const p of deletedPaths) {
@@ -286,7 +290,13 @@ export function judgeIndexPr(input) {
       return fail(`${p} 拿不到批准证据：${a.reason}`
         + '（删掉一个没批过的条目再手抄进索引，正是要挡的路径）');
     }
-    approved.push(markApproved(entry, { by: a.by || 'ci:verify-index-pr', at: a.at || '' }));
+    // autoCheck 只能来自批准该投稿的那次审核运行的报告；清掉 base pending 里可能夹带的同名字段，
+    // 否则索引 PR 可以靠伪造 pending 自带的 autoCheck 骗过推导比对。
+    const clean = { ...entry };
+    delete clean.autoCheck;
+    const trustedAutoCheck = trustedAutoChecks ? normalizeAutoCheck(trustedAutoChecks.get(p)) : null;
+    if (trustedAutoCheck) clean.autoCheck = trustedAutoCheck;
+    approved.push(markApproved(clean, { by: a.by || 'ci:verify-index-pr', at: a.at || '' }));
     evidences.push({ path: p, ...a });
   }
 
@@ -603,8 +613,44 @@ export async function attestPath({ cwd, baseRef, file, apiBase, token, owner, re
     commitSha: sha,
     pr: v.evidence.pr,
     headSha: v.evidence.headSha,
+    runId: v.evidence.runId || '',
     kind: v.kind,
   };
+}
+
+/**
+ * 取「批准该投稿的那次审核 run」的 module-audit-report artifact，并算成 autoCheck 索引。
+ * 依据不是 PR 声称的内容，而是 approve check 的 details_url 指向的那次 Actions run 里的原始报告。
+ * 下载后解压到临时目录，读完立即删除；任何一步失败抛错，由调用方在推导差异里显式暴露。
+ */
+export async function loadAutoCheckIndexForRun({ apiBase, token, owner, repo, runId, deps = {} }) {
+  if (deps.loadAutoCheckIndexForRun) return deps.loadAutoCheckIndexForRun({ apiBase, token, owner, repo, runId });
+  if (!runId || !/^\d+$/.test(String(runId))) throw new Error(`approve check 没有可用的 run id：${runId || '<空>'}`);
+  const base = String(apiBase || 'https://api.github.com').replace(/\/+$/, '');
+  const headers = {
+    authorization: `Bearer ${token}`,
+    accept: 'application/vnd.github+json',
+    'x-github-api-version': '2022-11-28',
+    'user-agent': 'sukisu-verify-index-pr',
+  };
+  const listRes = await fetch(`${base}/repos/${owner}/${repo}/actions/runs/${runId}/artifacts?per_page=100`, { headers });
+  if (!listRes.ok) throw new Error(`列 run ${runId} 的 artifact 失败：HTTP ${listRes.status}`);
+  const list = await listRes.json();
+  const artifact = (Array.isArray(list && list.artifacts) ? list.artifacts : [])
+    .find((a) => a && a.name === 'module-audit-report' && a.expired !== true);
+  if (!artifact) throw new Error(`run ${runId} 里没有未过期的 module-audit-report artifact`);
+  const zipRes = await fetch(`${base}/repos/${owner}/${repo}/actions/artifacts/${artifact.id}/zip`, { headers, redirect: 'follow' });
+  if (!zipRes.ok) throw new Error(`下载 artifact ${artifact.id} 失败：HTTP ${zipRes.status}`);
+  const zip = Buffer.from(await zipRes.arrayBuffer());
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-index-pr-audit-'));
+  try {
+    const zipPath = path.join(tmp, 'report.zip');
+    fs.writeFileSync(zipPath, zip);
+    execFileSync('unzip', ['-q', '-o', zipPath, '-d', tmp], { stdio: 'ignore' });
+    return loadAutoCheckIndex(tmp);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -841,6 +887,46 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   const settled = new Map();
   for (const p of deletedPaths) settled.set(p, await attest(p));
 
+  // autoCheck 是可复算的推导输入，但它的来源不是 pending 正文，而是批准该投稿的那次审核 run
+  // 的 module-audit-report artifact（approve check 的 run id 是外部凭据）。publish-from-main
+  // 在 main 上盖章时就是这么算的；derive 必须用同一份原始报告重算，否则新投稿的索引永远
+  // 比推导多一个 autoCheck 字段而被判红。取不到报告时不编造：按没有 autoCheck 推导，
+  // 与 PR 索引不一致就会在 diff 里明确暴露。
+  const autoChecks = new Map();
+  const autoCheckLoads = new Map();
+  const entryByPath = new Map(baseEntries.map((b) => [b.path, b.entry]));
+  const autoCheckRuns = [];
+  for (const p of deletedPaths) {
+    const evidence = settled.get(p);
+    const entry = entryByPath.get(p);
+    if (!evidence || !evidence.ok || !entry) continue;
+    let index = null;
+    try {
+      if (deps.autoCheckIndexForPath) {
+        index = await deps.autoCheckIndexForPath({ file: p, entry, evidence });
+      } else if (evidence.runId) {
+        const runId = String(evidence.runId);
+        if (!autoCheckLoads.has(runId)) {
+          autoCheckLoads.set(runId, loadAutoCheckIndexForRun({
+            apiBase, token, owner: opts.owner, repo: opts.repo, runId, deps,
+          }));
+        }
+        index = await autoCheckLoads.get(runId);
+      } else {
+        log.error(`[verify-index-pr] ${p} 的批准证据里没有审核 run id，无法复算 autoCheck（按无 autoCheck 推导）`);
+      }
+    } catch (e) {
+      log.error(`[verify-index-pr] 读取 ${p} 的审核报告失败：${String((e && e.message) || e).split('\n')[0]}（按无 autoCheck 推导）`);
+    }
+    if (index && typeof index.get === 'function') {
+      const ac = pickAutoCheckForEntry(index, entry);
+      if (ac) {
+        autoChecks.set(p, ac);
+        autoCheckRuns.push({ path: p, runId: evidence.runId || '', checkedAt: ac.checkedAt });
+      }
+    }
+  }
+
   // 动了台账 → 先取机器章的证据（这条 PR 有哪几枚提交 + 章指向的那枚提交上的台账长什么样）。
   // 取不到证据（列不出提交、那枚提交上的台账读不出、没有复核结论）一律按不合格处理，
   // 不按「这条 PR 没动台账」处理 —— 后者等于让一次读失败变成一次放行。
@@ -873,7 +959,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     baseIndex, baseEntries, deletedPaths, touchedPaths, actualIndex,
     attest: (p) => settled.get(p) || { ok: false, reason: '未取证' },
     dispositions, ledgerChanged, changedPaths, headEvidence, seal, repoState,
-    autoCheckBackfill, backfillChanged,
+    autoCheckBackfill, backfillChanged, autoChecks,
     allowedPaths: backfillChanged ? [...ALLOWED_INDEX_PR_PATHS, backfillRel] : ALLOWED_INDEX_PR_PATHS,
   });
   report.ok = verdict.ok;
@@ -899,6 +985,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   } : null;
   report.changedPaths = changedPaths;
   report.backfill = { changed: backfillChanged, file: backfillRel, entries: autoCheckBackfill.size };
+  report.autoCheck = { computed: autoChecks.size, runs: autoCheckRuns };
   report.evidences = (verdict.evidences || []).map((e) => ({ path: e.path, pr: e.pr, commitSha: e.commitSha, ok: e.ok, reason: e.reason }));
   for (const line of String(verdict.reason).split('\n')) (verdict.ok ? log.log : log.error).call(log, '[verify-index-pr] ' + line);
   writeReport();

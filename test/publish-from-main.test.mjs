@@ -14,6 +14,7 @@ import {
   assertMergeApproved,
   approvalBy,
   approvalVerifyHint,
+  runIdFromCheckUrl,
   stampEntry,
   stampPendingFile,
   findPrForCommit,
@@ -42,6 +43,21 @@ test('checkConclusion：同名多条取 completed_at 最新的那一条', () => 
     check(APPROVE_CHECK_NAME, 'neutral', { completed_at: '2026-10-02T00:00:00Z' }),
   ];
   assert.equal(checkConclusion(runs).conclusion, 'success');
+});
+
+test('checkConclusion：从 details_url 取出 Actions run id，供索引推导复算审核报告', () => {
+  assert.equal(runIdFromCheckUrl('https://github.com/o/r/actions/runs/50606748731/job/156154224345'), '50606748731');
+  assert.equal(runIdFromCheckUrl('https://github.com/o/r/actions/runs/50606748731'), '50606748731');
+  assert.equal(runIdFromCheckUrl(''), '');
+  const v = assertMergeApproved({
+    pr: prOk(),
+    checks: [check(APPROVE_CHECK_NAME, 'success', {
+      details_url: 'https://github.com/o/r/actions/runs/50606748731/job/1',
+    })],
+    mainBranch: 'main',
+  });
+  assert.equal(v.ok, true);
+  assert.equal(v.evidence.runId, '50606748731');
 });
 
 test('checkConclusion：没跑完的（conclusion=null）不算通过', () => {
