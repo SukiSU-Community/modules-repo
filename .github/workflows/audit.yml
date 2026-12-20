@@ -85,8 +85,10 @@ permissions:
   contents: read
   pull-requests: write
   # 索引 PR 的批准证据要从 check runs 里取（verify-index-pr.mjs 复用
-  # publish-from-main 的 findPrForCommit），所以这里也要读得到 checks。
+  # publish-from-main 的 findPrForCommit），且 autoCheck 要从批准那次审核 run 的
+  # module-audit-report artifact 复算，所以 checks 和 actions 都要只读权限。
   checks: read
+  actions: read
   issues: write
 
 jobs:
@@ -2553,6 +2555,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      checks: read
+      actions: read
     steps:
       # 检的是 PR head 本身，不是 GitHub 默认的 merge ref：要比的「这条索引提交从哪个 main
       # 分出来」只有 head 的历史里有答案。

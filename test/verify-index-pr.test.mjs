@@ -69,6 +69,37 @@ test('repo-state 参与推导：base 上的复验结论会回贴进索引，不�
   assert.equal(v2.ok, false);
 });
 
+test('autoCheck 参与推导：只认外部传入的可信摘要，并清掉 pending 里伪造的字段', () => {
+  const trusted = {
+    schema: AUTO_CHECK_SCHEMA, risk: 'medium', features: ['network'],
+    counts: { high: 0, medium: 1, low: 0, info: 0 }, checkedAt: 2000,
+  };
+  const forged = { ...trusted, risk: 'low', features: [] };
+  const baseIndex = { name: 'SukiSU-Ultra Modules', lastUpdate: 1, modules: [] };
+  // 投稿正文里伪造了一份高风险改低风险的 autoCheck；真实索引应由审核报告算出 trusted。
+  const entry = P('mod_ac', 1, { autoCheck: forged });
+  const baseEntries = [{ path: 'pending/mod_ac/1.json', entry }];
+  const approvedClean = { ...entry, autoCheck: trusted };
+  const { index } = buildIndex({ index: baseIndex, entries: [markApproved(approvedClean, { by: 'x', at: 'y' })] });
+  const base = {
+    baseIndex, baseEntries, actualIndex: index, deletedPaths: ['pending/mod_ac/1.json'],
+    touchedPaths: [], attest: okAttest,
+  };
+  const goods = judgeIndexPr({ ...base, autoChecks: new Map([['pending/mod_ac/1.json', trusted]]) });
+  assert.equal(goods.ok, true, goods.reason);
+
+  // 不提供可信摘要时，base pending 里伪造的 autoCheck 必须被清掉；PR 带 trusted 就判不一致。
+  const noExternal = judgeIndexPr(base);
+  assert.equal(noExternal.ok, false);
+  assert.match(noExternal.reason, /不一致/);
+
+  // 有人照着 pending 伪造值生成索引也不放行：推导不认正文里的 autoCheck。
+  const forgedIndex = buildIndex({ index: baseIndex, entries: [markApproved(entry, { by: 'x', at: 'y' })] }).index;
+  const forgedCheck = judgeIndexPr({ ...base, actualIndex: forgedIndex });
+  assert.equal(forgedCheck.ok, false);
+  assert.match(forgedCheck.reason, /不一致/);
+});
+
 test('旧模块自动检查回填：独立的回填 PR 可由推导放行；索引不匹配 / 混改都拒', () => {
   const ac = {
     schema: AUTO_CHECK_SCHEMA, risk: 'medium', features: ['network'],
@@ -235,9 +266,11 @@ function gitFixture() {
 }
 
 /** 复刻 index.yml 干的事：盖章 -> build-index --consume -> 提交到 PR 分支 */
-function makeIndexPr(dir, { tamper = null } = {}) {
+function makeIndexPr(dir, { tamper = null, autoCheck = null } = {}) {
   const f = path.join(dir, 'pending', 'mod_a', '1.json');
-  fs.writeFileSync(f, JSON.stringify(markApproved(JSON.parse(fs.readFileSync(f, 'utf8')), { by: 'x', at: 'y' }), null, 2) + '\n');
+  const stamped = markApproved(JSON.parse(fs.readFileSync(f, 'utf8')), { by: 'x', at: 'y' });
+  if (autoCheck) stamped.autoCheck = autoCheck;
+  fs.writeFileSync(f, JSON.stringify(stamped, null, 2) + '\n');
   const scripts = path.resolve(import.meta.dirname, '../scripts');
   execFileSync(process.execPath, [path.join(scripts, 'build-index.mjs'),
     '--pending', 'pending', '--index', 'json/modules.json', '--consume'], { cwd: dir, encoding: 'utf8' });
@@ -264,6 +297,43 @@ test('真仓库：机器人按流程生成的索引 PR，判定为一致 → 退
     { log, token: 't', attest: () => ({ ok: true, by: 'ci:approve#o/rPR7@aaaaaaaaaaaa', pr: 7, headSha: 'a'.repeat(40) }) });
   assert.equal(rc, 0, allLogs(log));
   assert.match(log.out.join('\n'), /索引与推导一致/);
+});
+
+test('真仓库：新投稿索引带 autoCheck 时，从批准 run 的报告复算一致才放行 → 退出 0', async () => {
+  const dir = gitFixture();
+  const ac = {
+    schema: AUTO_CHECK_SCHEMA, risk: 'medium', features: ['network', 'binary'],
+    counts: { high: 0, medium: 2, low: 1, info: 0 }, checkedAt: 1700000000000,
+  };
+  makeIndexPr(dir, { autoCheck: ac });
+  const m = await V();
+  const log = quiet();
+  const index = new Map([['mod_a', new Map([[1, ac]])]]);
+  const rc = await m.main(['--base', 'main', '--head', 'HEAD', '--owner', 'o', '--repo', 'r', '--cwd', dir], {
+    log, token: 't',
+    attest: () => ({ ok: true, by: 'ci:approve#o/rPR7@aaaaaaaaaaaa', pr: 7, headSha: 'a'.repeat(40), runId: '123' }),
+    autoCheckIndexForPath: () => index,
+  });
+  assert.equal(rc, 0, allLogs(log));
+  const report = path.join(dir, 'report.json');
+  await m.main(['--base', 'main', '--head', 'HEAD', '--owner', 'o', '--repo', 'r', '--cwd', dir, '--report', report], {
+    log: quiet(), token: 't',
+    attest: () => ({ ok: true, by: 'ci:approve#o/rPR7@aaaaaaaaaaaa', pr: 7, headSha: 'a'.repeat(40), runId: '123' }),
+    autoCheckIndexForPath: () => index,
+  });
+  const r = JSON.parse(fs.readFileSync(report, 'utf8'));
+  assert.equal(r.autoCheck.computed, 1);
+  assert.equal(r.autoCheck.runs[0].runId, '123');
+
+  // 复算不出摘要（或拿不到审核报告）时，PR 多出来的 autoCheck 不能混过去。
+  const log2 = quiet();
+  const rc2 = await m.main(['--base', 'main', '--head', 'HEAD', '--owner', 'o', '--repo', 'r', '--cwd', dir], {
+    log: log2, token: 't',
+    attest: () => ({ ok: true, by: 'ci:approve#o/rPR7@aaaaaaaaaaaa', pr: 7, headSha: 'a'.repeat(40), runId: '123' }),
+    autoCheckIndexForPath: () => new Map(),
+  });
+  assert.equal(rc2, 1, allLogs(log2));
+  assert.match(allLogs(log2), /与推导结果不一致/);
 });
 
 test('真仓库：回填 PR 由 build-index 生成索引后可通过 verify-index-pr，且坏回填必红', async () => {

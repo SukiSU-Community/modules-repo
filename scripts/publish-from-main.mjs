@@ -38,6 +38,12 @@ import { loadAutoCheckIndex, normalizeAutoCheck, pickAutoCheckForEntry } from '.
  */
 export const APPROVE_CHECK_NAME = 'approve';
 
+/** 从 check run 的 details_url 里取 Actions run id；拿不到返回空串。 */
+export function runIdFromCheckUrl(url) {
+  const m = String(url || '').match(/\/actions\/runs\/(\d+)/);
+  return m ? m[1] : '';
+}
+
 /**
  * 从一组 check run 里取某个名字的**最终**结论。
  *
@@ -52,7 +58,12 @@ export function checkConclusion(runs, name = APPROVE_CHECK_NAME) {
   if (!list.length) return { found: false, conclusion: null };
   list.sort((a, b) => String(b.completed_at || '').localeCompare(String(a.completed_at || '')));
   const top = list[0];
-  return { found: true, conclusion: top.conclusion ?? null, status: top.status ?? null };
+  return {
+    found: true,
+    conclusion: top.conclusion ?? null,
+    status: top.status ?? null,
+    runId: runIdFromCheckUrl(top.details_url || top.url),
+  };
 }
 
 /**
@@ -80,13 +91,16 @@ export function assertMergeApproved({ pr, checks = [], mainBranch = 'main' } = {
     return fail(`PR #${pr.number} 没有可用的 head sha`, { pr: pr.number });
   }
 
-  const { found, conclusion } = checkConclusion(checks, APPROVE_CHECK_NAME);
+  const { found, conclusion, runId } = checkConclusion(checks, APPROVE_CHECK_NAME);
   if (found && conclusion === 'success') {
     return {
       ok: true,
       kind: 'ci',
       reason: `PR #${pr.number} 的 ${APPROVE_CHECK_NAME} check 在 ${headSha.slice(0, 8)} 上为 success`,
-      evidence: { pr: pr.number, headSha, checkName: APPROVE_CHECK_NAME, conclusion },
+      evidence: {
+        pr: pr.number, headSha, checkName: APPROVE_CHECK_NAME, conclusion,
+        ...(runId ? { runId } : {}),
+      },
     };
   }
 
