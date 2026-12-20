@@ -1,6 +1,6 @@
 {
   "name": "SukiSU-Ultra Modules",
-  "lastUpdate": 1797702200230,
+  "lastUpdate": 1797759729432,
   "modules": [
     {
       "id": "device_faker",
@@ -37,6 +37,53 @@
         },
         "checkedAt": 1793087948569
       }
+    },
+    {
+      "id": "hma_oss_zygisk",
+      "name": "HMA-OSS Zygisk",
+      "author": "frknkrc44",
+      "description": "A Zygisk module to hide your app list, settings, package installers and some more.",
+      "uploader": "彧祜",
+      "coolapkUid": "2781460",
+      "submittedAt": 1797756240937,
+      "repoUrl": "https://github.com/frknkrc44/HMA-OSS",
+      "repoVerified": true,
+      "repoCheckedAt": 1797756239036,
+      "repoLicense": "AGPL-3.0",
+      "updateJson": "https://furkank.net/hma_oss_update_checker.json",
+      "autoCheck": {
+        "schema": "sukisu-auto-check-v1",
+        "risk": "medium",
+        "features": [
+          "network",
+          "exec",
+          "binary",
+          "delete",
+          "partial"
+        ],
+        "counts": {
+          "high": 0,
+          "medium": 835,
+          "low": 25,
+          "info": 1
+        },
+        "checkedAt": 1797758374527
+      },
+      "versions": [
+        {
+          "version": "oss-179",
+          "versionCode": 7304662,
+          "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/c7b99d668db58bb0acb51cbb01859b8c7736b978957d4dcad83bd177edb65e4d.zip",
+          "size": 2631968,
+          "time": 1797756240937,
+          "sha256": "c7b99d668db58bb0acb51cbb01859b8c7736b978957d4dcad83bd177edb65e4d",
+          "repoTag": "oss-179",
+          "repoDigest": "sha256:c7b99d668db58bb0acb51cbb01859b8c7736b978957d4dcad83bd177edb65e4d",
+          "publishedAt": 1797759729430
+        }
+      ],
+      "verified": false,
+      "repoCoversLatest": true
     },
     {
       "id": "zygisk_lsposed",
