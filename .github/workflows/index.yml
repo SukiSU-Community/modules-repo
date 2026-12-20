@@ -103,10 +103,15 @@ jobs:
       github.event_name != 'workflow_run' ||
       github.event.workflow_run.conclusion == 'success'
     steps:
-      # 要 diff-tree 出这一次提交改了哪些 pending，所以必须拿到那个提交本身。
+      # 要 diff-tree 出这一次提交改了哪些 pending，所以必须拿到那个提交本身；
+      # 但工作树（以及后面开索引 PR 的分支父提交）必须基于「此刻的 main」：
+      # 手工 dispatch 重试旧投稿时，目标提交可能落后于当前 main，如果分支从旧提交分叉，
+      # 期间 main 上合过的其他索引改动（例如自动更新）会让 json/modules.json 的
+      # lastUpdate 等行产生合并冲突，PR 直接变 CONFLICTING、根本跑不了检查。
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: main
 
       - uses: actions/setup-node@v4
         with:
@@ -297,11 +302,15 @@ jobs:
             exit 1
           fi
           BRANCH="index/rebuild-${RUN_ID}"
+          # 分支父提交用当前检出的 main（也就是这份工作树算改动时的基线），不是目标投稿的
+          # 合并提交 SHA：两者在「目标提交之后 main 又前进过」时不同，用旧 SHA 分叉会让
+          # 索引 PR 与当前 main 冲突。目标 SHA 只负责认定本次带入了哪些 pending。
+          BRANCH_BASE_SHA="$(git rev-parse HEAD)"
           node "$SCRIPTS_DIR/open-index-pr.mjs" \
             --root "$GITHUB_WORKSPACE" \
             --worker "$WORKER_URL" \
             --branch "$BRANCH" \
-            --base-sha "$SHA" \
+            --base-sha "$BRANCH_BASE_SHA" \
             --out-file pr-url.txt \
             --body "$(cat <<'BODY'
           索引重建，由 `Rebuild Index From Main` 生成，提交由投稿 Worker 的 GitHub App 写出。
