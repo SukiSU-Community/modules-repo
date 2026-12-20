@@ -14,7 +14,8 @@
           "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/0d7b717ba25d541b3ae064b93ffd618b330af32f1f55c9abebfaf8a560f9be12.zip",
           "size": 969705,
           "time": 1792296703101,
-          "sha256": "0d7b717ba25d541b3ae064b93ffd618b330af32f1f55c9abebfaf8a560f9be12"
+          "sha256": "0d7b717ba25d541b3ae064b93ffd618b330af32f1f55c9abebfaf8a560f9be12",
+          "publishedAt": 1793089988000
         }
       ],
       "verified": false,
@@ -58,7 +59,8 @@
           "time": 1797683838122,
           "sha256": "1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31",
           "repoTag": "v2.2.3",
-          "repoDigest": "sha256:1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31"
+          "repoDigest": "sha256:1851c6e7a7decdb08620ee51377c2afc7051facfcd9a31d385bc7f8097190d31",
+          "publishedAt": 1797691936000
         }
       ],
       "verified": false,
