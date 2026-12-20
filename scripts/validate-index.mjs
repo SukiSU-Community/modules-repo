@@ -156,6 +156,11 @@ export function validateIndex(doc) {
       }
       if (typeof v.size !== 'number' || v.size <= 0) push(`${vat} size 必须是正数`);
       if (typeof v.time !== 'number' || v.time <= 0) push(`${vat} time 必须是正数（毫秒时间戳）`);
+      // publishedAt 可选：老索引/外部索引没有它正常；出现就必须是正数毫秒时间戳。
+      if (hasOwn(v, 'publishedAt')
+        && (typeof v.publishedAt !== 'number' || !Number.isFinite(v.publishedAt) || v.publishedAt <= 0)) {
+        push(`${vat} publishedAt 必须是正数（毫秒时间戳）`);
+      }
       if (typeof v.sha256 !== 'string' || !SHA256_RE.test(v.sha256)) {
         push(`${vat} sha256 必须是 64 位十六进制`);
       }

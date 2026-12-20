@@ -968,3 +968,17 @@ test('调用方列不出 head 的 evidence/ 时不做互指认 —— 但白名�
   // 反过来：headEvidence 给了 []，引用就落空，这一格不能因为「列不出来」而变成放行。
   assert.equal(evJudge({ headEvidence: [] }).ok, false);
 });
+
+test('publishedAt 是时间戳不算内容差异：两次 buildIndex 盖的时间不同仍判一致', () => {
+  const base = { name: 'SukiSU-Ultra Modules', lastUpdate: 1, modules: [] };
+  const e = markApproved(P('mod_a'), { by: 'x', at: 'y' });
+  const a = buildIndex({ index: base, entries: [e], publishedAt: 111 }).index;
+  const b = buildIndex({ index: base, entries: [e], publishedAt: 222 }).index;
+  assert.notEqual(a.modules[0].versions[0].publishedAt, b.modules[0].versions[0].publishedAt);
+  assert.deepEqual(diffIndexes(a, b), []);
+
+  // 剥掉包装后其余字段仍逐字段比对：publishedAt 不是用来掩盖别的手改的。
+  const tampered = JSON.parse(stableStringify(b));
+  tampered.modules[0].versions[0].sha256 = '9'.repeat(64);
+  assert.match(diffIndexes(a, tampered).join('\n'), /内容不同/);
+});
