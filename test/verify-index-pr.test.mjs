@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
 import {
-  normalizeIndex, stableStringify, diffIndexes, judgeIndexPr, commitThatAdded, parseArgs,
+  normalizeIndex, stableStringify, diffIndexes, judgeIndexPr, publishedAtBackfillOnly, commitThatAdded, parseArgs,
   ledgerTouched, parseSeal, judgeLedgerSeal, ledgerSealEvidence, isEvidencePath,
   dispositionSubstance, parseReviews, readReviews,
 } from '../scripts/verify-index-pr.mjs';
@@ -981,4 +981,41 @@ test('publishedAt 是时间戳不算内容差异：两次 buildIndex 盖的时�
   const tampered = JSON.parse(stableStringify(b));
   tampered.modules[0].versions[0].sha256 = '9'.repeat(64);
   assert.match(diffIndexes(a, tampered).join('\n'), /内容不同/);
+});
+
+test('上架时间回填 PR：只动 publishedAt/lastUpdate 放行；其它字段或非法值都拒', () => {
+  const baseIndex = buildIndex({
+    index: { name: 'SukiSU-Ultra Modules', lastUpdate: 1, modules: [] },
+    entries: [markApproved(P('mod_a'), { by: 'x', at: 'y' })],
+  }).index;
+  const baseEntries = [];
+  const judge = (actualIndex) => judgeIndexPr({
+    baseIndex, baseEntries, deletedPaths: [], touchedPaths: [], actualIndex,
+    attest: () => ({ ok: false, reason: 'n/a' }),
+    changedPaths: ['json/modules.json'], allowedPaths: ['json/modules.json'],
+  });
+  const good = structuredClone(baseIndex);
+  good.modules[0].versions[0].publishedAt = Date.parse('2026-12-19T14:52:16Z');
+  good.lastUpdate = 999;
+  assert.equal(publishedAtBackfillOnly(baseIndex, good), true);
+  assert.equal(judge(good).ok, true, judge(good).reason);
+
+  const noChange = structuredClone(baseIndex);
+  assert.equal(publishedAtBackfillOnly(baseIndex, noChange), false);
+  assert.equal(judge(noChange).ok, false, '没有 publishedAt 变化时不能走回填通道');
+
+  const badValue = structuredClone(good);
+  badValue.modules[0].versions[0].publishedAt = -1;
+  assert.equal(publishedAtBackfillOnly(baseIndex, badValue), false);
+  assert.equal(judge(badValue).ok, false);
+
+  const extraEdit = structuredClone(good);
+  extraEdit.modules[0].versions[0].time = 123;
+  assert.equal(publishedAtBackfillOnly(baseIndex, extraEdit), false);
+  assert.equal(judge(extraEdit).ok, false, 'publishedAt 之外再改一个字段必须拒');
+
+  const withPubBase = structuredClone(good);
+  const removed = structuredClone(good);
+  delete removed.modules[0].versions[0].publishedAt;
+  assert.equal(publishedAtBackfillOnly(withPubBase, removed), false, '已有的 publishedAt 不许删');
 });
