@@ -2617,6 +2617,11 @@ jobs:
           DISPOSITIONS_FILE="${PREFIX:+$PREFIX/}json/dispositions.json"
           SCRIPTS_DIR="${PREFIX:+$PREFIX/}scripts"
 
+          # 索引 PR 分支由 Worker 从「投稿合并提交」派生，可能落后于当前 main（例如 main 随后合了
+          # 审核/推导脚本修复）。判定逻辑必须与 derive 那一步一样钉回当前 main 的 scripts/，
+          # 不能拿 PR 分支上携带的旧校验器放行 —— 既防误拒新投稿，也防旧逻辑绕过后来的收紧。
+          git checkout "$BASE_SHA" -- "$SCRIPTS_DIR"
+
           echo "重推导：base=${BASE_SHA:0:8}（此刻的 ${BASE_REF}），head=$(git rev-parse --short HEAD)"
           # --reviews 与 derive 那一步同名同路径：动了台账的那一半判据（机器章 + 复核结论）在这里
           # 再取一次，用的仍是同一个脚本、同一套判据。不带它就是台账类 PR 在合并这一步退成
