@@ -429,12 +429,15 @@ test('pickLatestStableZipRelease / pickLatestPrereleaseZipRelease：正式版与
     { tag_name: 'v1', created_at: '2026-01-01T00:00:00Z', prerelease: false, assets: [{ name: 'a.zip' }] },
     { tag_name: 'ci-1', created_at: '2026-06-01T00:00:00Z', prerelease: true, assets: [{ name: 'b.zip' }] },
     { tag_name: 'v2', created_at: '2026-02-01T00:00:00Z', prerelease: false, assets: [{ name: 'c.zip' }] },
-    // 预发布即使 published_at 更早，也按 created_at 排 —— 与 pickLatestZipRelease 的口径一致。
+    // 草稿先建、之后才发布：created_at 更早但 published_at 更晚，必须按正式发布的时间选中它。
+    { tag_name: 'v-draft-then-published', created_at: '2025-12-01T00:00:00Z', published_at: '2026-04-01T00:00:00Z', prerelease: false, assets: [{ name: 'e.zip' }] },
+    // 预发布按 published_at 倒序（缺 published_at 才回退 created_at）。
     { tag_name: 'ci-0', created_at: '2026-03-01T00:00:00Z', published_at: '2025-01-01T00:00:00Z', prerelease: true, assets: [{ name: 'd.zip' }] },
   ];
-  assert.equal(pickLatestStableZipRelease(releases).tag_name, 'v2');
+  assert.equal(pickLatestStableZipRelease(releases).tag_name, 'v-draft-then-published');
   assert.equal(pickLatestPrereleaseZipRelease(releases).tag_name, 'ci-1');
-  assert.equal(releaseTimestamp({ created_at: '2026-03-01T00:00:00Z', published_at: '2025-01-01T00:00:00Z' }), Date.parse('2026-03-01T00:00:00Z'));
+  assert.equal(releaseTimestamp({ created_at: '2026-03-01T00:00:00Z', published_at: '2025-01-01T00:00:00Z' }), Date.parse('2025-01-01T00:00:00Z'));
+  assert.equal(releaseTimestamp({ created_at: '2026-03-01T00:00:00Z' }), Date.parse('2026-03-01T00:00:00Z'));
 });
 
 test('rankZipAssets：排除 log 调试变体、优先命中模块 id 词段的资产', () => {
