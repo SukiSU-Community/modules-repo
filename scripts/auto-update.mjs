@@ -12,9 +12,13 @@
  *   - 一次 PR 只等一次 `approve`，索引链路的开销是常数而不是随模块数增长。
  *
  * 两条发现路径：
- *   A. repo：`repoUrl` 且 `repoVerified:true`。取 `/releases` 里 created_at 最新的「带 .zip
- *      资产」的 Release → 下载 → 解包根 `module.prop` → 版本号以包内为准。新包会被上传到
+ *   A. repo：`repoUrl` 且 `repoVerified:true`。取 `/releases` 里 created_at 最新、带 `.zip`
+ *      资产的 Release → 下载 → 解包根 `module.prop` → 版本号以包内为准。新包会被上传到
  *      索引仓的 `assets-v1`，并在版本上记 `repoTag=<tag_name>`，构成证据 A。
+ *      GitHub 的 Pre-release（`prerelease:true`）与正式版分开挑：先看最新正式版，只有
+ *      正式版没有更新时才看最新预发布；预发布收录时在版本上写 `prerelease:true`（契约
+ *      §1 的可选标记），正式版不写这一格。同一 Release 有多个 .zip 资产时按「像不像
+ *      这个模块的正式包」排序后逐个试，不再盲取 GitHub 返回的第一个。
  *   B. updateJson：模块自带 `updateJson`。读它声明的 version/versionCode/zipUrl → 下载 zip
  *      → 解包 `module.prop` 复核 id 与 updateJson 未漂移 → 版本上记 `autoVia=update-json`。
  *      这条路径**不上传**：zip 由原作者托管，索引只记录地址与摘要。
@@ -65,14 +69,51 @@ export function sha256Hex(buffer) {
 
 /** Release 的排序时间戳；坏值当 0（排到最后，不会被选中）。 */
 export function releaseTimestamp(release) {
-  const t = Date.parse(release && (release.published_at || release.created_at) ? (release.published_at || release.created_at) : '');
+  // 用 created_at 而不是 published_at 排序：草稿发布后 published_at 可能为空，而 created_at
+  // 一定存在（与 pickLatestZipRelease 的注释同一条口径；以前这里写反了，两个字段口径不一）。
+  const raw = release && (release.created_at || release.published_at);
+  const t = Date.parse(typeof raw === 'string' ? raw : '');
   return Number.isFinite(t) ? t : 0;
 }
 
-/** Release 里第一个 `.zip` 资产；没有返回 null。 */
-export function zipAssetOf(release) {
+/** Release 里所有 `.zip` 资产（保持 GitHub 返回顺序）。 */
+export function zipAssetsOf(release) {
   const assets = Array.isArray(release && release.assets) ? release.assets : [];
-  return assets.find((a) => a && typeof a.name === 'string' && a.name.toLowerCase().endsWith('.zip')) || null;
+  return assets.filter((a) => a && typeof a.name === 'string' && a.name.toLowerCase().endsWith('.zip'));
+}
+
+/** Release 里第一个 `.zip` 资产；没有返回 null。（保留旧导出，调用方需要多资产时用 zipAssetsOf。） */
+export function zipAssetOf(release) {
+  return zipAssetsOf(release)[0] || null;
+}
+
+/** 资产名里带「日志 / 调试」之类的变体扣分；文件名命中模块 id 的词段加分。 */
+const LOG_VARIANT_RE = /(?:^|[-_.])(?:log|debug)(?:[-_.]|$)/i;
+
+function zipAssetScore(asset, moduleId) {
+  const name = String((asset && asset.name) || '').toLowerCase();
+  if (!name) return 0;
+  let score = 0;
+  if (LOG_VARIANT_RE.test(name) || /release[-_]log/i.test(name)) score -= 100;
+  const tokens = String(moduleId || '').toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+  for (const token of tokens) {
+    if (name.includes(token)) score += 10;
+  }
+  return score;
+}
+
+/**
+ * 按「像不像这个模块的正式安装包」给同一个 Release 里的 .zip 资产排序。
+ *
+ * 只做排序不做剔除：排第一的仍然要过完整校验（id / versionCode / digest），校验失败再试
+ * 下一个。典型场景是 LSPosed：一个 Release 同时有 `...-release-log.zip`（带日志的调试包）
+ * 与 `...-release.zip`，前者在 GitHub 返回数组里排第一，旧逻辑会直接把它当成正式包。
+ */
+export function rankZipAssets(release, moduleId) {
+  return zipAssetsOf(release)
+    .map((asset, index) => ({ asset, index, score: zipAssetScore(asset, moduleId) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((x) => x.asset);
 }
 
 /**
@@ -80,6 +121,10 @@ export function zipAssetOf(release) {
  *
  * 用 created_at 而不是 published_at 排序：草稿发布后 published_at 可能为空，而 created_at
  * 一定存在；两者对「最近一次发布」的排序结果在实践中一致。
+ *
+ * 注意本函数**不区分** Pre-release（预发布也是正常的 Release 对象，只是 `prerelease:true`）。
+ * 自动更新要分通道挑：先 pickLatestStableZipRelease，没有更新再看 pickLatestPrereleaseZipRelease，
+ * 预发布收录时由调用方在版本条目上写 `prerelease:true`。
  */
 /** 索引仓 assets-v1 里某个资产的公开下载地址（GitHub 固定格式）。 */
 export function assetDownloadUrl(assetsRepo, tag, assetName) {
@@ -91,6 +136,18 @@ export function pickLatestZipRelease(releases) {
   return list
     .filter((r) => r && !r.draft && zipAssetOf(r))
     .sort((a, b) => releaseTimestamp(b) - releaseTimestamp(a))[0] || null;
+}
+
+/** 只挑正式版（`prerelease !== true`）；没有正式版 Release 时返回 null。 */
+export function pickLatestStableZipRelease(releases) {
+  const list = Array.isArray(releases) ? releases : [];
+  return pickLatestZipRelease(list.filter((r) => r && r.prerelease !== true));
+}
+
+/** 只挑 Pre-release（`prerelease === true`）；没有预发布 Release 时返回 null。 */
+export function pickLatestPrereleaseZipRelease(releases) {
+  const list = Array.isArray(releases) ? releases : [];
+  return pickLatestZipRelease(list.filter((r) => r && r.prerelease === true));
 }
 
 /** 模块当前最高 versionCode（没有版本时 0）。 */
@@ -229,9 +286,9 @@ export function buildPendingJson({
   return out;
 }
 
-/** 版本条目：两条路径共用 sha256/auto/autoVia/repoDigest，repo 路径多一个 repoTag。 */
+/** 版本条目：两条路径共用 sha256/auto/autoVia/repoDigest，repo 路径多一个 repoTag（预发布多一个 prerelease:true）。 */
 export function buildVersionEntry({
-  version, versionCode, zipUrl, size, time, sha256, autoVia, repoTag,
+  version, versionCode, zipUrl, size, time, sha256, autoVia, repoTag, prerelease,
 }) {
   const entry = {
     version,
@@ -245,6 +302,8 @@ export function buildVersionEntry({
     autoVia,
   };
   if (autoVia === 'repo' && repoTag) entry.repoTag = repoTag;
+  // 空值省略键：只有预发布才写 true，正式版不带这一格（与 auto 的写法一致）。
+  if (prerelease === true) entry.prerelease = true;
   return entry;
 }
 
@@ -316,11 +375,130 @@ async function uploadZipAsset({
 // ── 发现新版本：repo 路径 ─────────────────────────────────────────────────
 
 /**
+ * 用某个 Release 的 zip 资产尝试发现新版本（只做校验 + 上传，不决定通道）。
+ *
+ * 返回 {status:'submitted', ...} / {status:'skipped', reason} /
+ * {status:'rejected', reason} / {status:'fallback', reason}。
+ *
+ * 同一个 Release 有多个 .zip 资产时按 rankZipAssets 排序后逐个试：包坏、id 对不上
+ * （例如同一 Release 同时有 riru / zygisk 两种变体）就换下一个；版本号不高于索引 → fallback；
+ * 其余作者侧问题（updateJson 漂移、digest 对不上）→ rejected，不回退 updateJson。
+ */
+async function tryRepoRelease({
+  module, release, assetsRepo, http, token, nowMs, releaseTag, submit, log,
+}) {
+  const candidates = rankZipAssets(release, module.id);
+  let rejectReason = '';
+  let noDigestReason = '';
+
+  for (const asset of candidates) {
+    const expectedDigest = normalizeDigest(asset.digest);
+    if (!expectedDigest) {
+      // GitHub 早期上传的资产 digest 可能为 null：没法证明下载字节与资产同一份，
+      // 不下载、不拒死，记作 fallback 让模块还有机会走 updateJson。
+      noDigestReason = noDigestReason
+        || `Release ${release.tag_name} 的资产 ${asset.name} 没有 digest，无法证明下载字节`;
+      continue;
+    }
+
+    // 同一份字节已经进过索引：不必再下载 64MiB，也不必重复上传。
+    if (hasDigest(module, asset.digest)) {
+      return { status: 'skipped', reason: `Release ${release.tag_name} 的字节已是最新（摘要已存在）` };
+    }
+
+    if (typeof asset.browser_download_url !== 'string' || !asset.browser_download_url) {
+      throw new Error(`Release ${release.tag_name} 的资产 ${asset.name} 没有下载地址`);
+    }
+    const zipRes = await http.getBuffer(asset.browser_download_url, {
+      headers: { accept: 'application/octet-stream' },
+      maxBytes: MAX_ZIP_BYTES,
+    });
+    if (zipRes.status !== 200) {
+      throw new Error(`下载 ${asset.browser_download_url} 返回 HTTP ${zipRes.status}（GitHub 资产下载失败，整个 run 中止）`);
+    }
+    const bytes = zipRes.body;
+    const inspected = inspectModuleZip(bytes);
+    if (!inspected.ok) {
+      rejectReason = rejectReason || `包不可用：${inspected.error}`;
+      continue;
+    }
+    if (inspected.prop.id !== module.id) {
+      rejectReason = rejectReason || `包内 id 是「${inspected.prop.id}」，与索引的「${module.id}」不一致`;
+      continue;
+    }
+    const ver = versionFromProp(inspected.prop);
+    if (!ver.ok) return { status: 'rejected', reason: ver.error };
+
+    const highest = highestVersionCode(module);
+    if (ver.versionCode <= highest) {
+      return { status: 'fallback', reason: `Release ${release.tag_name} 的 versionCode ${ver.versionCode} 不高于索引最高 ${highest}` };
+    }
+    const uj = checkUpdateJsonUnchanged(module, inspected.prop);
+    if (!uj.ok) return { status: 'rejected', reason: uj.error };
+
+    const digest = sha256Hex(bytes);
+    // GitHub 的 asset digest 是这串字节的权威摘要；下载回来的字节必须与它一致，
+    // 否则「Release 里的这份资产」和「我们实际落盘/索引的这份包」就不是同一份。
+    if (expectedDigest !== `sha256:${digest}`) {
+      return { status: 'rejected', reason: `下载字节与 Release 资产 digest 不一致（资产 ${expectedDigest}，下载 sha256:${digest}）` };
+    }
+    const assetName = `${digest}.zip`;
+    const version = buildVersionEntry({
+      version: ver.version,
+      versionCode: ver.versionCode,
+      zipUrl: assetDownloadUrl(assetsRepo, releaseTag, assetName),
+      size: bytes.length,
+      time: releaseEpochMs(release, nowMs),
+      sha256: digest,
+      autoVia: 'repo',
+      repoTag: release.tag_name,
+      prerelease: release.prerelease === true,
+    });
+
+    // dry-run 不真的上传，但 pending 里要给出「真跑时会写进去」的地址，否则演练结果没有参考价值。
+    if (!submit) {
+      return { status: 'submitted', version, releaseTag, assetName, reused: false };
+    }
+
+    const assetsRelease = await fetchAssetsRelease({
+      http, token, owner: assetsRepo.owner, repo: assetsRepo.repo, tag: releaseTag,
+    });
+    const uploaded = await uploadZipAsset({
+      http,
+      token,
+      owner: assetsRepo.owner,
+      repo: assetsRepo.repo,
+      release: assetsRelease,
+      assetName,
+      bytes,
+      log,
+    });
+    return {
+      status: 'submitted',
+      version: { ...version, zipUrl: uploaded.asset.browser_download_url },
+      releaseTag,
+      assetName,
+      reused: uploaded.reused,
+    };
+  }
+
+  if (rejectReason) return { status: 'rejected', reason: rejectReason };
+  if (noDigestReason) return { status: 'fallback', reason: noDigestReason };
+  return { status: 'fallback', reason: `Release ${release.tag_name} 没有可用的 .zip 资产` };
+}
+
+/**
  * 从仓库发现新版本。返回 {status:'submitted', ...} / {status:'skipped', reason} /
  * {status:'rejected', reason} / {status:'fallback', reason}。
  *
- * fallback 只用于「这个仓库没有可用的 zip Release / 没有比索引更新的版本」——此时若模块
- * 还有 updateJson，可以走 B 路径。复核失败（id、updateJson、包结构）是 rejected，不回退。
+ * 正式版与 Pre-release 分开挑（契约 §1 的 `prerelease`）：
+ *   1. 先看最新的**正式版** Release。有更新就提交正式版（不带 prerelease 键），
+ *      不因为最近一条 Release 是 CI 预发布就把正式版的更新漏掉；
+ *   2. 正式版没有更新（或没有正式版）时再看最新的**预发布** Release，有更新就收录并在
+ *      版本条目上写 `prerelease:true`，让 App / 站点可以把它和正式版区分开。
+ *
+ * fallback 只用于「这个仓库没有可用的 zip Release / 没有比索引更新的版本 / 资产没有 digest」——
+ * 此时若模块还有 updateJson，可以走 B 路径。复核失败（id、updateJson、包结构）是 rejected，不回退。
  */
 async function discoverFromRepo({
   module, slug, assetsRepo, http, token, nowMs, releaseTag, submit, log,
@@ -329,92 +507,30 @@ async function discoverFromRepo({
   const listRes = await githubGetJson(http, token, listUrl);
   assertGithubOk(listRes, `读取 ${slug.owner}/${slug.repo} 的 Releases`);
 
-  const release = pickLatestZipRelease(listRes.json);
-  if (!release) {
-    return { status: 'fallback', reason: '仓库没有带 .zip 资产的 Release' };
-  }
-  const asset = zipAssetOf(release);
-
-  // 同一份字节已经进过索引：不必再下载 64MiB，也不必重复上传。
-  if (hasDigest(module, asset.digest)) {
-    return { status: 'skipped', reason: `Release ${release.tag_name} 的字节已是最新（摘要已存在）` };
+  const stableRelease = pickLatestStableZipRelease(listRes.json);
+  let stableResult = null;
+  if (stableRelease) {
+    stableResult = await tryRepoRelease({
+      module, release: stableRelease, assetsRepo, http, token, nowMs, releaseTag, submit, log,
+    });
+    if (stableResult.status === 'submitted' || stableResult.status === 'rejected') return stableResult;
   }
 
-  if (typeof asset.browser_download_url !== 'string' || !asset.browser_download_url) {
-    throw new Error(`Release ${release.tag_name} 的资产 ${asset.name} 没有下载地址`);
-  }
-  const zipRes = await http.getBuffer(asset.browser_download_url, {
-    headers: { accept: 'application/octet-stream' },
-    maxBytes: MAX_ZIP_BYTES,
-  });
-  if (zipRes.status !== 200) {
-    throw new Error(`下载 ${asset.browser_download_url} 返回 HTTP ${zipRes.status}（GitHub 资产下载失败，整个 run 中止）`);
-  }
-  const bytes = zipRes.body;
-  const inspected = inspectModuleZip(bytes);
-  if (!inspected.ok) {
-    return { status: 'rejected', reason: `包不可用：${inspected.error}` };
-  }
-  if (inspected.prop.id !== module.id) {
-    return { status: 'rejected', reason: `包内 id 是「${inspected.prop.id}」，与索引的「${module.id}」不一致` };
-  }
-  const ver = versionFromProp(inspected.prop);
-  if (!ver.ok) return { status: 'rejected', reason: ver.error };
-
-  const highest = highestVersionCode(module);
-  if (ver.versionCode <= highest) {
-    return { status: 'fallback', reason: `Release ${release.tag_name} 的 versionCode ${ver.versionCode} 不高于索引最高 ${highest}` };
-  }
-  const uj = checkUpdateJsonUnchanged(module, inspected.prop);
-  if (!uj.ok) return { status: 'rejected', reason: uj.error };
-
-  const digest = sha256Hex(bytes);
-  // GitHub 的 asset digest 是这串字节的权威摘要；下载回来的字节必须与它一致，
-  // 否则「Release 里的这份资产」和「我们实际落盘/索引的这份包」就不是同一份。
-  const expectedDigest = normalizeDigest(asset.digest);
-  if (!expectedDigest) {
-    return { status: 'rejected', reason: `Release ${release.tag_name} 的资产 ${asset.name} 没有 digest，无法证明下载字节` };
-  }
-  if (expectedDigest !== `sha256:${digest}`) {
-    return { status: 'rejected', reason: `下载字节与 Release 资产 digest 不一致（资产 ${expectedDigest}，下载 sha256:${digest}）` };
-  }
-  const assetName = `${digest}.zip`;
-  const version = buildVersionEntry({
-    version: ver.version,
-    versionCode: ver.versionCode,
-    zipUrl: assetDownloadUrl(assetsRepo, releaseTag, assetName),
-    size: bytes.length,
-    time: releaseEpochMs(release, nowMs),
-    sha256: digest,
-    autoVia: 'repo',
-    repoTag: release.tag_name,
-  });
-
-  // dry-run 不真的上传，但 pending 里要给出「真跑时会写进去」的地址，否则演练结果没有参考价值。
-  if (!submit) {
-    return { status: 'submitted', version, releaseTag, assetName, reused: false };
+  const preRelease = pickLatestPrereleaseZipRelease(listRes.json);
+  if (preRelease) {
+    const preResult = await tryRepoRelease({
+      module, release: preRelease, assetsRepo, http, token, nowMs, releaseTag, submit, log,
+    });
+    if (preResult.status === 'submitted') return preResult;
+    // 正式版已经有结论（最新 / 没有前进）时，预发布的失败只是 CI 侧噪音：
+    // 保留正式版的结论，不让它挡住 updateJson 回退或把模块标成 rejected。
+    if (preResult.status === 'rejected' && !stableResult) return preResult;
+    if (stableResult) return stableResult;
+    return preResult;
   }
 
-  const assetsRelease = await fetchAssetsRelease({
-    http, token, owner: assetsRepo.owner, repo: assetsRepo.repo, tag: releaseTag,
-  });
-  const uploaded = await uploadZipAsset({
-    http,
-    token,
-    owner: assetsRepo.owner,
-    repo: assetsRepo.repo,
-    release: assetsRelease,
-    assetName,
-    bytes,
-    log,
-  });
-  return {
-    status: 'submitted',
-    version: { ...version, zipUrl: uploaded.asset.browser_download_url },
-    releaseTag,
-    assetName,
-    reused: uploaded.reused,
-  };
+  if (stableResult) return stableResult;
+  return { status: 'fallback', reason: '仓库没有带 .zip 资产的 Release' };
 }
 
 // ── 发现新版本：updateJson 路径 ───────────────────────────────────────────
@@ -705,7 +821,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     outcomes.push({
       id: module.id,
       action: 'submitted',
-      reason: `${result.version.autoVia === 'repo' ? '仓库' : 'updateJson'} → ${result.version.versionCode}${result.reused ? '（资产复用）' : ''}`,
+      reason: `${result.version.autoVia === 'repo'
+        ? (result.version.prerelease === true ? '仓库（预发布）' : '仓库')
+        : 'updateJson'} → ${result.version.versionCode}${result.reused ? '（资产复用）' : ''}`,
     });
 
     if (result.version.autoVia === 'repo') {

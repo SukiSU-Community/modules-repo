@@ -335,6 +335,10 @@ export function normalizeEntry(raw, source = '<memory>') {
       return fail(`version ${version} 的 auto 不是布尔：${JSON.stringify(v.auto)}`);
     }
     const auto = v.auto === true;
+    if (v.prerelease !== undefined && typeof v.prerelease !== 'boolean') {
+      return fail(`version ${version} 的 prerelease 不是布尔：${JSON.stringify(v.prerelease)}`);
+    }
+    const prerelease = v.prerelease === true;
     const autoVia = typeof v.autoVia === 'string' ? v.autoVia.trim() : '';
     // 「auto 却说不出 via」「说了 via 却不是 auto」都是**读不懂**的标记，一律拒：
     // 前者会让 §3.3 的每一条判据都落空（守卫要按 autoVia 分岔），
@@ -365,6 +369,8 @@ export function normalizeEntry(raw, source = '<memory>') {
       // 这个问题多一种答法。
       ...(auto ? { auto: true } : {}),
       ...(auto && autoVia ? { autoVia } : {}),
+      // 预发布标记（契约 §1）：只有 `true` 值得写，false 与缺省同义（正式版）。
+      ...(prerelease ? { prerelease: true } : {}),
     });
   }
 

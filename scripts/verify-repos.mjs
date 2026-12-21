@@ -65,17 +65,24 @@ export function normalizeDigest(raw) {
  * 为什么不是「最新版本」：老版本可能没有仓库证据（补仓库之前发的），此时最新版本本来
  * 就没有可复验的证据；但这个模块仍可能因为某个历史版本有证据而绿着。契约要求看
  * 「最大 versionCode 且带 repoDigest 的那一版」，正是这个口径。
+ *
+ * 正式版优先：预发布（`prerelease:true`）往往是 CI 临时产物，随时可能被删；如果拿它当
+ * 复验证据，删掉一个预发布标签就会把整条模块的 repoVerified 撤掉。所以有正式版证据时
+ * 只看正式版，只有模块全是预发布版本时才退回预发布。
  */
 export function latestEvidenceVersion(module) {
   const versions = Array.isArray(module && module.versions) ? module.versions : [];
-  let best = null;
+  let bestStable = null;
+  let bestAny = null;
   for (const v of versions) {
     if (!v || typeof v !== 'object') continue;
     if (!Number.isInteger(v.versionCode) || v.versionCode <= 0) continue;
     if (!normalizeDigest(v.repoDigest)) continue;
-    if (!best || v.versionCode > best.versionCode) best = v;
+    if (!bestAny || v.versionCode > bestAny.versionCode) bestAny = v;
+    if (v.prerelease === true) continue;
+    if (!bestStable || v.versionCode > bestStable.versionCode) bestStable = v;
   }
-  return best;
+  return bestStable || bestAny;
 }
 
 /** 解析 checksums.txt，返回 Map<小写摘要, 文件名>。认不出的行直接跳过（不是错误）。 */
