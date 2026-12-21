@@ -69,9 +69,10 @@ export function sha256Hex(buffer) {
 
 /** Release 的排序时间戳；坏值当 0（排到最后，不会被选中）。 */
 export function releaseTimestamp(release) {
-  // 用 created_at 而不是 published_at 排序：草稿发布后 published_at 可能为空，而 created_at
-  // 一定存在（与 pickLatestZipRelease 的注释同一条口径；以前这里写反了，两个字段口径不一）。
-  const raw = release && (release.created_at || release.published_at);
+  // 用 published_at 而不是 created_at 排序：草稿可以先创建、之后才正式发布，
+  // 这期间 created_at 仍是草稿创建时间，只有 published_at 反映真正对外发布的时间。
+  // 缺 published_at（老数据/异常对象）时才回退 created_at。
+  const raw = release && (release.published_at || release.created_at);
   const t = Date.parse(typeof raw === 'string' ? raw : '');
   return Number.isFinite(t) ? t : 0;
 }

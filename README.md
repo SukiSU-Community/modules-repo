@@ -900,7 +900,7 @@ node --test test/build-index.test.mjs   # 只跑这一个文件
    `verifyReposCore()`（与独立 CLI 同一份实现）。仓库 404/私有 → 撤绿标（`repoVerified=false`）；
    GitHub 5xx / rate limit → **保留旧状态**（一次宕机不该撤任何人的标）；401/其它 4xx/网络错误
    → 整个 run 红，不产生半截状态。
-2. **发现新版本**：`repoUrl && repoVerified` 的模块优先看仓库 Release（按 `created_at` 倒序）。
+2. **发现新版本**：`repoUrl && repoVerified` 的模块优先看仓库 Release（按 `published_at` 倒序，缺失时回退 `created_at`）。
    正式版（`prerelease !== true`）与 Pre-release（`prerelease === true`）分开挑：先看最新的
    正式版，有更新就收录正式版（版本条目不带 `prerelease` 键）；正式版没有前进时再看最新的
    Pre-release，收录时写 `prerelease:true` 以便 App / 站点区分。同一个 Release 有多个 `.zip`
