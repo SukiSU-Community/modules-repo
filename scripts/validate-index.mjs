@@ -182,6 +182,9 @@ export function validateIndex(doc) {
       if (hasOwn(v, 'auto') && typeof v.auto !== 'boolean') {
         push(`${vat} auto 必须是布尔值（只有自动收录才写 true）`);
       }
+      if (hasOwn(v, 'prerelease') && typeof v.prerelease !== 'boolean') {
+        push(`${vat} prerelease 必须是布尔值（只有预发布版本才写 true）`);
+      }
       if (hasOwn(v, 'autoVia')) {
         if (AUTO_VIAS.indexOf(v.autoVia) < 0) {
           push(`${vat} autoVia 只能是 ${AUTO_VIAS.join(' | ')}：${JSON.stringify(v.autoVia)}`);

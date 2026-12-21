@@ -1438,3 +1438,27 @@ test('上架时间：CI 新增版本时写 publishedAt，已有版本不被覆�
   assert.equal(versions.find((v) => v.versionCode === 100).publishedAt, T1, '旧版本的上架时间不许被后来的重建改写');
   assert.equal(versions.find((v) => v.versionCode === 200).publishedAt, T2, '这一轮新增的版本才盖上架时间');
 });
+
+test('prerelease：build-index 保留 true、省略 false，并拒绝非布尔值', () => {
+  const pre = entry({
+    versions: [{
+      version: 'v2.0.0', versionCode: 200, zipUrl: 'https://example.com/b.zip', size: 2048,
+      time: 1700000100000, sha256: sha(2), prerelease: true,
+    }],
+  });
+  const built = buildIndex({ index: emptyIndex, entries: [pre] }).index;
+  assert.equal(built.modules[0].versions[0].prerelease, true);
+  assert.equal(validateIndex(built).ok, true);
+
+  const plain = buildIndex({ index: emptyIndex, entries: [entry()] }).index;
+  assert.equal('prerelease' in plain.modules[0].versions[0], false, '正式版不写 prerelease 键');
+
+  const bad = normalizeEntry(entry({
+    versions: [{
+      version: 'v2.0.0', versionCode: 200, zipUrl: 'https://example.com/b.zip', size: 2048,
+      time: 1700000100000, sha256: sha(2), prerelease: 'yes',
+    }],
+  }));
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /prerelease/);
+});

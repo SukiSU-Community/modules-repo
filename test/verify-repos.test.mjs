@@ -315,3 +315,10 @@ test('normalizeDigest：只接受 sha256:<64hex>', () => {
   assert.equal(normalizeDigest(`${'a'.repeat(64)}`), '');
   assert.equal(normalizeDigest(''), '');
 });
+
+test('latestEvidenceVersion：正式版证据优先于 versionCode 更高的预发布证据（CI 预发布随时可能被删）', () => {
+  const stable = { versionCode: 5, repoTag: 'v2', repoDigest: DIGEST };
+  const prerelease = { versionCode: 6, repoTag: 'ci-6', repoDigest: DIGEST, prerelease: true };
+  assert.equal(latestEvidenceVersion({ versions: [prerelease, stable] }), stable);
+  assert.equal(latestEvidenceVersion({ versions: [prerelease] }), prerelease);
+});

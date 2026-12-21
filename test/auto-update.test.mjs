@@ -11,6 +11,10 @@ import {
   main,
   sha256Hex,
   pickLatestZipRelease,
+  pickLatestStableZipRelease,
+  pickLatestPrereleaseZipRelease,
+  rankZipAssets,
+  releaseTimestamp,
   highestVersionCode,
   checkUpdateJsonUnchanged,
   buildPendingJson,
@@ -419,6 +423,222 @@ test('updateJson 路径：updateJson 里的 versionCode 回退 → 跳过', asyn
 });
 
 // ── 上限 ──────────────────────────────────────────────────────────────────
+
+test('pickLatestStableZipRelease / pickLatestPrereleaseZipRelease：正式版与 Pre-release 分开挑', () => {
+  const releases = [
+    { tag_name: 'v1', created_at: '2026-01-01T00:00:00Z', prerelease: false, assets: [{ name: 'a.zip' }] },
+    { tag_name: 'ci-1', created_at: '2026-06-01T00:00:00Z', prerelease: true, assets: [{ name: 'b.zip' }] },
+    { tag_name: 'v2', created_at: '2026-02-01T00:00:00Z', prerelease: false, assets: [{ name: 'c.zip' }] },
+    // 预发布即使 published_at 更早，也按 created_at 排 —— 与 pickLatestZipRelease 的口径一致。
+    { tag_name: 'ci-0', created_at: '2026-03-01T00:00:00Z', published_at: '2025-01-01T00:00:00Z', prerelease: true, assets: [{ name: 'd.zip' }] },
+  ];
+  assert.equal(pickLatestStableZipRelease(releases).tag_name, 'v2');
+  assert.equal(pickLatestPrereleaseZipRelease(releases).tag_name, 'ci-1');
+  assert.equal(releaseTimestamp({ created_at: '2026-03-01T00:00:00Z', published_at: '2025-01-01T00:00:00Z' }), Date.parse('2026-03-01T00:00:00Z'));
+});
+
+test('rankZipAssets：排除 log 调试变体、优先命中模块 id 词段的资产', () => {
+  const release = {
+    assets: [
+      { name: 'LSPosed-v2.2.3-7984-release-log.zip' },
+      { name: 'LSPosed-v2.2.3-7984-release.zip' },
+      { name: 'notes.txt' },
+    ],
+  };
+  const ranked = rankZipAssets(release, 'zygisk_lsposed');
+  assert.deepEqual(ranked.map((a) => a.name), [
+    'LSPosed-v2.2.3-7984-release.zip',
+    'LSPosed-v2.2.3-7984-release-log.zip',
+  ]);
+  const variants = rankZipAssets({
+    assets: [{ name: 'pkg-v1-riru-release.zip' }, { name: 'pkg-v1-zygisk-release.zip' }],
+  }, 'zygisk_lsposed');
+  assert.equal(variants[0].name, 'pkg-v1-zygisk-release.zip');
+});
+
+test('buildVersionEntry：只有预发布版本写 prerelease:true', () => {
+  const base = { version: 'v', versionCode: 1, zipUrl: 'u', size: 1, time: 1, sha256: 'a'.repeat(64), autoVia: 'repo', repoTag: 'v1' };
+  assert.equal(buildVersionEntry({ ...base, prerelease: true }).prerelease, true);
+  assert.equal('prerelease' in buildVersionEntry({ ...base, prerelease: false }), false);
+  assert.equal('prerelease' in buildVersionEntry(base), false);
+});
+
+test('repo 路径：正式版优先于更新的 Pre-release，且多 zip 时取正式包不是 log 包', async () => {
+  const stableZip = makeModuleZip({ id: 'demo', version: '2.0', versionCode: '5', updateJson: 'https://cdn.example/up.json' });
+  const logZip = makeModuleZip({ id: 'demo', version: '2.0-log', versionCode: '5', updateJson: 'https://cdn.example/up.json' });
+  const preZip = makeModuleZip({ id: 'demo', version: '2.1', versionCode: '6', updateJson: 'https://cdn.example/up.json' });
+  const stableHex = sha256Hex(stableZip);
+  const logHex = sha256Hex(logZip);
+  const preHex = sha256Hex(preZip);
+  const http = fakeHttp({
+    [REPO]: { status: 200, json: { license: { spdx_id: 'MIT' } } },
+    'https://api.github.com/repos/o/r/releases/tags/v1': { status: 200, json: { tag_name: 'v1', assets: [{ name: 'x.zip', digest: DIGEST }] } },
+    'https://api.github.com/repos/o/r/releases?per_page=30': {
+      status: 200,
+      json: [
+        {
+          tag_name: 'ci-6',
+          prerelease: true,
+          created_at: '2026-10-02T00:00:00Z',
+          assets: [{ name: 'demo-2.1-release.zip', browser_download_url: 'https://github.com/o/r/releases/download/ci-6/pre.zip', digest: `sha256:${preHex}` }],
+        },
+        {
+          tag_name: 'v2',
+          prerelease: false,
+          created_at: '2026-10-01T00:00:00Z',
+          // GitHub 返回顺序里 log 包在前：旧逻辑会盲取它。
+          assets: [
+            { name: 'demo-2.0-release-log.zip', browser_download_url: 'https://github.com/o/r/releases/download/v2/log.zip', digest: `sha256:${logHex}` },
+            { name: 'demo-2.0-release.zip', browser_download_url: 'https://github.com/o/r/releases/download/v2/release.zip', digest: `sha256:${stableHex}` },
+          ],
+        },
+      ],
+    },
+    'https://github.com/o/r/releases/download/v2/release.zip': { status: 200, body: stableZip },
+  });
+  const res = await main([], {}, {
+    index: { modules: [baseModule()] },
+    previousState: { checkedAt: 0, modules: {} },
+    http,
+    now: () => NOW,
+    assetsRepo: { owner: 'o', repo: 'r' },
+    githubToken: 't',
+    dryRun: true,
+    log: () => {},
+  });
+  assert.deepEqual(res.submitted, [{ id: 'demo', via: 'repo', versionCode: 5 }]);
+  const pending = JSON.parse(res.files.find((f) => f.path === 'pending/demo/5.json').content);
+  assert.equal(pending.versions[0].version, '2.0');
+  assert.equal(pending.versions[0].repoTag, 'v2');
+  assert.equal('prerelease' in pending.versions[0], false);
+  assert.equal(pending.versions[0].sha256, stableHex);
+});
+
+test('repo 路径：正式版已是最新时收录 Pre-release，并写 prerelease:true', async () => {
+  const stableZip = makeModuleZip({ id: 'demo', version: '2.0', versionCode: '5', updateJson: 'https://cdn.example/up.json' });
+  const stableHex = sha256Hex(stableZip);
+  const logZip = makeModuleZip({ id: 'demo', version: '2.1-log', versionCode: '6', updateJson: 'https://cdn.example/up.json' });
+  const preZip = makeModuleZip({ id: 'demo', version: '2.1', versionCode: '6', updateJson: 'https://cdn.example/up.json' });
+  const logHex = sha256Hex(logZip);
+  const preHex = sha256Hex(preZip);
+  const mod = baseModule({
+    versions: [{
+      version: '2.0', versionCode: 5, zipUrl: 'https://github.com/o/r/releases/download/v2/release.zip',
+      size: stableZip.length, time: Date.parse('2026-10-01T00:00:00Z'), sha256: stableHex,
+      repoTag: 'v2', repoDigest: `sha256:${stableHex}`,
+    }],
+  });
+  const http = fakeHttp({
+    [REPO]: { status: 200, json: { license: { spdx_id: 'MIT' } } },
+    'https://api.github.com/repos/o/r/releases/tags/v2': {
+      status: 200,
+      json: { tag_name: 'v2', assets: [{ name: 'release.zip', digest: `sha256:${stableHex}` }] },
+    },
+    'https://api.github.com/repos/o/r/releases?per_page=30': {
+      status: 200,
+      json: [
+        {
+          tag_name: 'ci-6',
+          prerelease: true,
+          created_at: '2026-10-02T00:00:00Z',
+          assets: [
+            { name: 'demo-2.1-release-log.zip', browser_download_url: 'https://github.com/o/r/releases/download/ci-6/log.zip', digest: `sha256:${logHex}` },
+            { name: 'demo-2.1-release.zip', browser_download_url: 'https://github.com/o/r/releases/download/ci-6/release.zip', digest: `sha256:${preHex}` },
+          ],
+        },
+        {
+          tag_name: 'v2',
+          prerelease: false,
+          created_at: '2026-10-01T00:00:00Z',
+          assets: [{ name: 'release.zip', browser_download_url: 'https://github.com/o/r/releases/download/v2/release.zip', digest: `sha256:${stableHex}` }],
+        },
+      ],
+    },
+    'https://github.com/o/r/releases/download/ci-6/release.zip': { status: 200, body: preZip },
+  });
+  const res = await main([], {}, {
+    index: { modules: [mod] },
+    previousState: { checkedAt: 0, modules: {} },
+    http,
+    now: () => NOW,
+    assetsRepo: { owner: 'o', repo: 'r' },
+    githubToken: 't',
+    dryRun: true,
+    log: () => {},
+  });
+  assert.deepEqual(res.submitted, [{ id: 'demo', via: 'repo', versionCode: 6 }]);
+  const pending = JSON.parse(res.files.find((f) => f.path === 'pending/demo/6.json').content);
+  assert.equal(pending.versions[0].version, '2.1');
+  assert.equal(pending.versions[0].prerelease, true);
+  assert.equal(pending.versions[0].repoTag, 'ci-6');
+  assert.equal(pending.versions[0].sha256, preHex);
+  assert.match(res.markdown, /预发布/);
+});
+
+test('repo 路径：多 zip 变体里第一个 id 不符时继续试下一个', async () => {
+  const wrongZip = makeModuleZip({ id: 'riru_lsposed', version: '2.0', versionCode: '5', updateJson: 'https://cdn.example/up.json' });
+  const rightZip = makeModuleZip({ id: 'demo', version: '2.0', versionCode: '5', updateJson: 'https://cdn.example/up.json' });
+  const wrongHex = sha256Hex(wrongZip);
+  const rightHex = sha256Hex(rightZip);
+  const http = fakeHttp({
+    [REPO]: { status: 200, json: { license: { spdx_id: 'MIT' } } },
+    'https://api.github.com/repos/o/r/releases/tags/v1': { status: 200, json: { tag_name: 'v1', assets: [{ name: 'x.zip', digest: DIGEST }] } },
+    'https://api.github.com/repos/o/r/releases?per_page=30': {
+      status: 200,
+      json: [{
+        tag_name: 'v2',
+        created_at: '2026-10-01T00:00:00Z',
+        assets: [
+          { name: 'pkg-a.zip', browser_download_url: 'https://github.com/o/r/releases/download/v2/a.zip', digest: `sha256:${wrongHex}` },
+          { name: 'pkg-b.zip', browser_download_url: 'https://github.com/o/r/releases/download/v2/b.zip', digest: `sha256:${rightHex}` },
+        ],
+      }],
+    },
+    'https://github.com/o/r/releases/download/v2/a.zip': { status: 200, body: wrongZip },
+    'https://github.com/o/r/releases/download/v2/b.zip': { status: 200, body: rightZip },
+  });
+  const res = await main([], {}, {
+    index: { modules: [baseModule()] },
+    previousState: { checkedAt: 0, modules: {} },
+    http,
+    now: () => NOW,
+    assetsRepo: { owner: 'o', repo: 'r' },
+    githubToken: 't',
+    dryRun: true,
+    log: () => {},
+  });
+  assert.deepEqual(res.submitted, [{ id: 'demo', via: 'repo', versionCode: 5 }]);
+  const pending = JSON.parse(res.files.find((f) => f.path === 'pending/demo/5.json').content);
+  assert.equal(pending.versions[0].sha256, rightHex);
+});
+
+test('repo 路径：资产没有 digest 不下载，回退到 updateJson', async () => {
+  const ujZip = makeModuleZip({ id: 'demo', version: '2.0', versionCode: '5', updateJson: 'https://cdn.example/up.json' });
+  const http = fakeHttp({
+    [REPO]: { status: 200, json: { license: { spdx_id: 'MIT' } } },
+    'https://api.github.com/repos/o/r/releases/tags/v1': { status: 200, json: { tag_name: 'v1', assets: [{ name: 'x.zip', digest: DIGEST }] } },
+    'https://api.github.com/repos/o/r/releases?per_page=30': {
+      status: 200,
+      json: [{ tag_name: 'v2', created_at: '2026-10-01T00:00:00Z', assets: [{ name: 'x.zip', browser_download_url: 'https://github.com/o/r/releases/download/v2/x.zip' }] }],
+    },
+    'https://cdn.example/up.json': { status: 200, json: { id: 'demo', version: '2.0', versionCode: 5, zipUrl: 'https://cdn.example/demo.zip' } },
+    'https://cdn.example/demo.zip': { status: 200, body: ujZip },
+  });
+  const res = await main([], {}, {
+    index: { modules: [baseModule()] },
+    previousState: { checkedAt: 0, modules: {} },
+    http,
+    now: () => NOW,
+    assetsRepo: { owner: 'o', repo: 'r' },
+    githubToken: 't',
+    dryRun: true,
+    log: () => {},
+  });
+  assert.deepEqual(res.submitted, [{ id: 'demo', via: 'update-json', versionCode: 5 }]);
+  const pending = JSON.parse(res.files.find((f) => f.path === 'pending/demo/5.json').content);
+  assert.equal(pending.versions[0].autoVia, 'update-json');
+  assert.equal('prerelease' in pending.versions[0], false);
+});
 
 test(`一次最多提交 ${MAX_MODULES_PER_RUN} 个模块`, async () => {
   const routes = {};

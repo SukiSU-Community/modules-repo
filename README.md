@@ -822,8 +822,8 @@ node scripts/validate-index.mjs path/to.json   # 校验指定文件
 `id` 与 `versionCode` 不重复、`sha256` 合法、`zipUrl` 为 http(s)；
 模块级可选字段：`repoUrl`（连同其结论 `repoVerified` / `repoCheckedAt` / `repoLicense` 与派生键
 `repoCoversLatest`）、`updateJson`，以及作者主页两格（`authorCoolapkUrl` / `authorGithubUrl`）；
-版本级可选字段：`repoTag` / `repoDigest` / `auto` / `autoVia`。这些键出现时必须是归一化后的形状
-（`repoDigest` 必须与该版本 `sha256` 是同一个包）。
+版本级可选字段：`repoTag` / `repoDigest` / `auto` / `autoVia` / `prerelease`。这些键出现时必须是归一化后的形状
+（`repoDigest` 必须与该版本 `sha256` 是同一个包；`prerelease:true` 表示这一版来自仓库的 Pre-release，正式版省略该键）。
 退出码 0 通过，1 失败。建议接在 CI 和 pre-commit 上。
 
 ### 校验专栏
@@ -900,11 +900,16 @@ node --test test/build-index.test.mjs   # 只跑这一个文件
    `verifyReposCore()`（与独立 CLI 同一份实现）。仓库 404/私有 → 撤绿标（`repoVerified=false`）；
    GitHub 5xx / rate limit → **保留旧状态**（一次宕机不该撤任何人的标）；401/其它 4xx/网络错误
    → 整个 run 红，不产生半截状态。
-2. **发现新版本**：`repoUrl && repoVerified` 的模块优先看仓库 Release（按 `created_at` 倒序，
-   取第一个带 `.zip` 的），没有可用 Release 或版本没前进时回退到模块的 `updateJson`。
+2. **发现新版本**：`repoUrl && repoVerified` 的模块优先看仓库 Release（按 `created_at` 倒序）。
+   正式版（`prerelease !== true`）与 Pre-release（`prerelease === true`）分开挑：先看最新的
+   正式版，有更新就收录正式版（版本条目不带 `prerelease` 键）；正式版没有前进时再看最新的
+   Pre-release，收录时写 `prerelease:true` 以便 App / 站点区分。同一个 Release 有多个 `.zip`
+   资产时按「排除 log/debug 变体 + 匹配模块 id 词段」排序后逐个校验（不再盲取第一个）。
+   没有可用 Release 或版本没前进时回退到模块的 `updateJson`。
    两条路径都会下载 zip、解包根目录 `module.prop`，并复核：
    `id` 与索引一致、`versionCode` 严格大于索引当前最高、包内 `updateJson` 与索引**完全一致**
    （含从无到有/从有到无）。任一不符 → 拒绝该模块并写原因，绝不带上错误数据开 PR。
+   Release 资产没有 `digest`（GitHub 早期资产）时不下载也不拒死，按「仓库路径没有结果」回退。
 3. **提交**：zip 上传到本仓库的 `assets-v1` Release（asset 名是 `<sha256>.zip`，已存在则复用），
    然后**一次性** POST 到 Worker 的 `/auto/pr`，带上 `pending/<id>/<versionCode>.json` 与
    `json/repo-state.json`。上传失败或任何一步抛错，整个 run 红——不会只发一半。
