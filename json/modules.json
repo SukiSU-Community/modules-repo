@@ -1,7 +1,46 @@
 {
   "name": "SukiSU-Ultra Modules",
-  "lastUpdate": 1797760781040,
+  "lastUpdate": 1797824101086,
   "modules": [
+    {
+      "id": "YH_YC",
+      "name": "月虹一键隐藏模块",
+      "author": "酷安@月虹yh",
+      "authorCoolapkUrl": "https://www.coolapk.com/u/29413028",
+      "description": "[支持kernelsu，APatch，Magisk所有分支，支持越狱，免解等特殊ROOT方式]",
+      "source": "https://www.coolapk.com/feed/74901050?s=MWEzZGY5ZjUyYTcxMTRnNmIyODljZWF6a1675",
+      "uploader": "彧祜",
+      "coolapkUid": "2781460",
+      "submittedAt": 1797824003988,
+      "autoCheck": {
+        "schema": "sukisu-auto-check-v1",
+        "risk": "medium",
+        "features": [
+          "exec",
+          "binary",
+          "partial"
+        ],
+        "counts": {
+          "high": 0,
+          "medium": 2,
+          "low": 0,
+          "info": 0
+        },
+        "checkedAt": 1797824046848
+      },
+      "versions": [
+        {
+          "version": "v5.6.0",
+          "versionCode": 560,
+          "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/784da7229c7bb7fc2a387eceed7029b4338096564d8b275768faa604ce01ae23.zip",
+          "size": 702021,
+          "time": 1797824003988,
+          "sha256": "784da7229c7bb7fc2a387eceed7029b4338096564d8b275768faa604ce01ae23",
+          "publishedAt": 1797824101084
+        }
+      ],
+      "verified": false
+    },
     {
       "id": "device_faker",
       "name": "Device Faker",
