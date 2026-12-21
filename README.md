@@ -245,7 +245,7 @@ https://cdn.jsdelivr.net/gh/SukiSU-Community/modules-repo@main/json/proxies.json
 App 就等于把「下载能不能成功」赌在某一家免费服务上。
 
 **生效方式：远程非空就整份替换内置。** App 侧的合并规则是「远程 `proxies.json` 加载成功、
-解析出至少一条 → 以远程为准；内置的 4 条只在拉取失败、文档坏掉、远程列表为空时兜底」。
+解析出至少一条 → 以远程为准；内置列表（`BUILTIN_PROXIES`）只在拉取失败、文档坏掉、远程列表为空时兜底」。
 所以**删掉一条远程条目是真的会生效**，不会被内置那条原地顶回来。反过来说，改完 json 却发现
 App 里没变化，先查 CDN 缓存（见「合并之后：CDN 必须失效」），而不是怀疑 App 没读这份文件。
 
@@ -270,7 +270,8 @@ App 里没变化，先查 CDN 缓存（见「合并之后：CDN 必须失效」�
 2. **代理会失效，所以列表要能远程更新**：每次增删都改 `lastUpdate`，并让 jsDelivr 缓存失效（见
    「合并之后：CDN 必须失效」）。
    实测不通的 `ghfast.top`、`github.moeyy.xyz`、`gh.api.99988866.xyz` 和不支持 Range 请求的
-   `gitproxy.click` 不收录；下次想加回来，先自己实测再改。
+   `gitproxy.click`、`ghproxy.imciel.com`（带 `Range` 或 `HEAD` 一律 403，App 的首包竞速会测不到它）不收录；
+   下次想加回来，先自己实测再改。
 3. **App 只会把它当前缀**：形如 `https://gh-proxy.org/https://github.com/...`，GitHub 原地址保持不变。
    因此 `baseUrl` 只允许 scheme + host，不能以 `/` 结尾，也不能再包含第二段 `https://`。
 4. **规则与 App 端 `ProxyUrl.isValidBaseUrl` 保持一致，索引只会更严、不会更松**：长度 ≤ 128、host
