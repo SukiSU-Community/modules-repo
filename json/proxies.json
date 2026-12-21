@@ -6,6 +6,7 @@
     { "id": "ghproxy-monkeyray", "name": "ghproxy.monkeyray.net", "baseUrl": "https://ghproxy.monkeyray.net", "note": "稳定较快" },
     { "id": "v6-gh-proxy", "name": "v6.gh-proxy.org", "baseUrl": "https://v6.gh-proxy.org", "note": "较稳定" },
     { "id": "gh-chjina", "name": "gh.chjina.com", "baseUrl": "https://gh.chjina.com", "note": "速度较快" },
+    { "id": "cdn-gh-proxy", "name": "cdn.gh-proxy.org", "baseUrl": "https://cdn.gh-proxy.org", "note": "手机端较快，首包快" },
     { "id": "gh-proxy-org", "name": "gh-proxy.org", "baseUrl": "https://gh-proxy.org", "note": "原主站，兜底" }
   ]
 }
