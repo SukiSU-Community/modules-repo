@@ -1,6 +1,6 @@
 {
   "name": "SukiSU-Ultra Modules",
-  "lastUpdate": 1797848682625,
+  "lastUpdate": 1797936084989,
   "modules": [
     {
       "id": "YH_YC",
@@ -87,7 +87,7 @@
       "submittedAt": 1797756240937,
       "repoUrl": "https://github.com/frknkrc44/HMA-OSS",
       "repoVerified": true,
-      "repoCheckedAt": 1797756239036,
+      "repoCheckedAt": 1797935984581,
       "repoLicense": "AGPL-3.0",
       "updateJson": "https://furkank.net/hma_oss_update_checker.json",
       "autoCheck": {
@@ -134,9 +134,23 @@
       "submittedAt": 1797683838122,
       "repoUrl": "https://github.com/LSPosed/LSPosed",
       "repoVerified": true,
-      "repoCheckedAt": 1797759645335,
+      "repoCheckedAt": 1797935984581,
       "updateJson": "https://lsposed.zip/update.json",
       "versions": [
+        {
+          "version": "v2.2.3 (7984)",
+          "versionCode": 7984,
+          "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/4954aeda23dcdb8cec5e8bf73fa15f15b4e28a3e0fcf6b16e88447507ebc798d.zip",
+          "size": 6162964,
+          "time": 1797842540000,
+          "sha256": "4954aeda23dcdb8cec5e8bf73fa15f15b4e28a3e0fcf6b16e88447507ebc798d",
+          "repoTag": "ci-7984",
+          "repoDigest": "sha256:4954aeda23dcdb8cec5e8bf73fa15f15b4e28a3e0fcf6b16e88447507ebc798d",
+          "auto": true,
+          "autoVia": "repo",
+          "prerelease": true,
+          "publishedAt": 1797936084988
+        },
         {
           "version": "v2.2.3 (7982)",
           "versionCode": 7982,
@@ -168,7 +182,7 @@
           "low": 15,
           "info": 16
         },
-        "checkedAt": 1797759682060
+        "checkedAt": 1797936030398
       }
     }
   ]
