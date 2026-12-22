@@ -1,10 +1,17 @@
 {
-  "checkedAt": 1797759645335,
+  "checkedAt": 1797935984581,
   "modules": {
+    "hma_oss_zygisk": {
+      "repoUrl": "https://github.com/frknkrc44/HMA-OSS",
+      "repoVerified": true,
+      "repoCheckedAt": 1797935984581,
+      "repoLicense": "AGPL-3.0",
+      "updateJson": "https://furkank.net/hma_oss_update_checker.json"
+    },
     "zygisk_lsposed": {
       "repoUrl": "https://github.com/LSPosed/LSPosed",
       "repoVerified": true,
-      "repoCheckedAt": 1797759645335,
+      "repoCheckedAt": 1797935984581,
       "updateJson": "https://lsposed.zip/update.json"
     }
   }
