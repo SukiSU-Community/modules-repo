@@ -1,0 +1,49 @@
+# 索引（json/modules.json）更新后，立即通知 modules-site 跑一次酷安原帖同步。
+#
+# 为什么不直接在 index.yml / audit.yml 里加：索引改动可能来自合并索引 PR、自动更新等多个入口，
+# 监听 main 上 json/modules.json 的 push 可以覆盖所有入口，又不用改动原有审核/合并流程。
+#
+# 需要在 modules-repo 仓库配置：
+#   secret MODULES_SITE_DISPATCH_TOKEN
+#     一个对 SukiSU-Community/modules-site 有 Contents: write 权限的 fine-grained PAT
+#     （或带 repo 权限的 classic PAT），只用于向 modules-site 发送 repository_dispatch。
+# 没有配置时本工作流会给出 warning 并跳过，不阻塞索引仓库流程。
+
+name: Notify Modules Site
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "json/modules.json"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: notify-modules-site
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 通知 modules-site 同步酷安原帖
+        shell: bash
+        env:
+          DISPATCH_TOKEN: ${{ secrets.MODULES_SITE_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISPATCH_TOKEN:-}" ]; then
+            echo "::warning::未配置 MODULES_SITE_DISPATCH_TOKEN，无法立即触发 modules-site 同步；请配置对 SukiSU-Community/modules-site 有 Contents: write 权限的 PAT 后重跑。"
+            exit 0
+          fi
+          curl -sS -f -X POST \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/SukiSU-Community/modules-site/dispatches" \
+            -d '{"event_type":"coolapk-index-updated"}'
+          echo "已通知 modules-site 执行酷安原帖同步"
