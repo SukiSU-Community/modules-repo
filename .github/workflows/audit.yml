@@ -2647,6 +2647,7 @@ jobs:
             --report verify-at-merge.report.json
 
       - name: 合并（squash：main 上每个索引状态都对应一个过检的 PR）
+        id: merge-to-main
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2699,6 +2700,8 @@ jobs:
       # modules-site 每 6 小时的定时同步仍会兜底。
       # -------------------------------------------------------------------
       - name: 通知 modules-site 同步酷安原帖
+        # 合并成功后即使后面的 CDN 清理失败也要通知；同步本身在独立仓库，失败只 warning。
+        if: always() && steps.merge-to-main.outcome == 'success'
         shell: bash
         env:
           DISPATCH_TOKEN: ${{ secrets.MODULES_SITE_DISPATCH_TOKEN }}
