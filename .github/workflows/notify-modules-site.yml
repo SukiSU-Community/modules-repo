@@ -1,7 +1,11 @@
 # 索引（json/modules.json）更新后，立即通知 modules-site 跑一次酷安原帖同步。
 #
-# 为什么不直接在 index.yml / audit.yml 里加：索引改动可能来自合并索引 PR、自动更新等多个入口，
-# 监听 main 上 json/modules.json 的 push 可以覆盖所有入口，又不用改动原有审核/合并流程。
+# 两条路径互补：
+#   - 人工合并/推送改动 json/modules.json：本 workflow 的 push 触发器负责；
+#   - audit.yml 的 merge-index 用 GITHUB_TOKEN 自动合并索引 PR：GitHub 不会让
+#     GITHUB_TOKEN 产生的 push 再触发 workflow，所以 audit.yml 在合并后直接发
+#     repository_dispatch（事件同为 coolapk-index-updated）。
+# 这样无论索引是自动合并还是人工合入，都会立即触发同步。
 #
 # 需要在 modules-repo 仓库配置：
 #   secret MODULES_SITE_DISPATCH_TOKEN

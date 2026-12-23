@@ -2687,3 +2687,35 @@ jobs:
           SCRIPTS_DIR="${PREFIX:+$PREFIX/}scripts"
           node "$SCRIPTS_DIR/purge-cdn.mjs"
 
+      # -------------------------------------------------------------------
+      # 通知 modules-site 立即同步酷安原帖。
+      #
+      # 为什么不能只靠 notify-modules-site.yml 的 push 触发：本作业用
+      # GITHUB_TOKEN 的 `gh pr merge` 合并索引 PR，GitHub 刻意不让
+      # GITHUB_TOKEN 产生的 push 再触发其他 workflow；所以索引 PR 自动合并后
+      # notify-modules-site 不会启动。这里在合并后直接发 repository_dispatch，
+      # 覆盖自动合并这条主路径；notify-modules-site 的 push 触发继续兜住人工合并。
+      # 没配 Secret 或通知失败只给 warning，不阻断已经完成的索引合并；
+      # modules-site 每 6 小时的定时同步仍会兜底。
+      # -------------------------------------------------------------------
+      - name: 通知 modules-site 同步酷安原帖
+        shell: bash
+        env:
+          DISPATCH_TOKEN: ${{ secrets.MODULES_SITE_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISPATCH_TOKEN:-}" ]; then
+            echo "::warning::未配置 MODULES_SITE_DISPATCH_TOKEN，跳过立即同步；modules-site 的 6 小时定时同步仍会兜底。"
+            exit 0
+          fi
+          if ! curl -sS -f -X POST \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/SukiSU-Community/modules-site/dispatches" \
+            -d '{"event_type":"coolapk-index-updated"}'; then
+            echo "::warning::通知 modules-site 同步失败；modules-site 的 6 小时定时同步仍会兜底。"
+            exit 0
+          fi
+          echo "已通知 modules-site 执行酷安原帖同步"
+
