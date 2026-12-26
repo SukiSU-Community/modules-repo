@@ -1,0 +1,154 @@
+{
+  "version": 1,
+  "source": "SukiSU-Community/modules-backend",
+  "sourceRef": "main",
+  "sourceCommit": "34ef159d6698c9f2f65505808543c92fdbaab41b",
+  "generatedAt": "2026-12-26T15:27:21.655Z",
+  "files": [
+    {
+      "path": "audit/ai-review.mjs",
+      "sha256": "879acbc46d91e0b45bc2a674156822bf5188a986701bff2b6972005a35ec495a",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/ai-review.test.mjs",
+      "sha256": "2aefbde585d3cbbcd302365b94e8ec10936f4c2c89b89b016608dca616d8a416",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/calibration-budget.mjs",
+      "sha256": "78510743e095dbdee03e8bf9b1f509d72931c6b1e2bb3d10572c07fd4c16ec97",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/calibration-probe.mjs",
+      "sha256": "1c2d9a1e1f3f522cbe4729b2ea647bdb8847fef720163e035de3fe2f38d554db",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/calibration-tools.test.mjs",
+      "sha256": "079bedc83086d4874ea2a762e3a8e57c2953b249cb786cd98724e5bd30c7a382",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/detection-regression.test.mjs",
+      "sha256": "d2d6aedfea639071eb7f3ca35a90c2f600c802bac467e3629f22c40121c608fa",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/dex-forensics.mjs",
+      "sha256": "7dcd301f1d0ad9beec333bf1cf039027f81a00cd332438fe859ac0c2886d0251",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/dex-forensics.test.mjs",
+      "sha256": "24c723372665f116498c6ecd0c974ed48b84cb832cc2e0bdb3c9faf1414244a3",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/elf-forensics.mjs",
+      "sha256": "caac5d3ec8f15ddd0dbabd432fc00b09a15cdbee7cbc2c5cfd32573284cd74e7",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/elf-forensics.test.mjs",
+      "sha256": "148762ef68d3b61f3cab0720199f2d71048155b83e8b77c39919ddc564ebb3ac",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fix03.test.mjs",
+      "sha256": "bdf888bf3b1a784f8a6d1468eeae9dc3cde01a9f49727cbd671c1f9189cc59fd",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures.mjs",
+      "sha256": "e6f81e1c615e9f536ad53e2cc91b2f8c437f8935a6a83832459513b95624a277",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures/PROVENANCE.md",
+      "sha256": "e72301e66857a597d4ed5aef1ea7dd4c78dd5f2c6f76a9b956276cbf7d51eb49",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures/arm64-v8a.so",
+      "sha256": "273fb76fff00187d8fadeb201191a5987722cbe3e5937a81ef2800db1f5a4e28",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures/d8-minimal.dex",
+      "sha256": "26331cedb7a2c8bce9afee6e012823e130f46b12ab7949638ffd66570251080d",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures/detach-arm32",
+      "sha256": "cb82b3a80b8a76f90293fc558e066b1d29d76e0fd1d27149d70e6cd57d0d1785",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures/device_faker_cli",
+      "sha256": "f73027f5b3562bf19e0251ab24a934aabb033a8b978f93d19c1927d2c0410ae1",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures/hma-arm64.so",
+      "sha256": "dfa7bd47ed7a89610f93c7545999d8c1c998fd83b459ca0a8e84b708f192d7c1",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures/hma-armeabi-v7a.so",
+      "sha256": "7d7b4bdb3673da0d853b08c501db02c63b92ec4ac9d0ee90b9855547cd82de21",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/fixtures/hma-x86.so",
+      "sha256": "e66239e4ad7e6a64403eb9ba1a8ba799f4a0b2656ade5e2303ca8528c2b422df",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/malice-axis.test.mjs",
+      "sha256": "0ff70ab4d2ce0273788cf07ccb0a2284b1e2edb95108e4087f413cdf8ac45df2",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/risk-rules.mjs",
+      "sha256": "1c27742f68b6b9d8748df722cda272070018d915bf31423761e95b70bd72080e",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/scan-cli.test.mjs",
+      "sha256": "e1a8783807a05dc2fe82c67253d4a74a33aa7bd7ddc09938a5fe7817064733d3",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/scan.mjs",
+      "sha256": "45171a5ac5eab848ec2240d79e3463dc9e02b9859d5f644743beacc8fcd09cea",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/scan.test.mjs",
+      "sha256": "f8e0f0c5e221266a5669f028e6b0c3e097472d1cd2f58fd75051f032bf4107f3",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/tmpdir-ref.test.mjs",
+      "sha256": "8debf75dd6a9db60bf0e00d391b6f8b133a2fbb42805f764089afed7a432cd85",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/workflows/audit.yml",
+      "sha256": "1f70b79e6658ca3b00721a8d3d66f8f1b31dfc97eadd42b753ab0856089b84c5",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/workflows/index.yml",
+      "sha256": "062b3d05c87af1ef0ad4cac6e1c8d7d2fcdda09be85553bcfcf45249cf5fcdf7",
+      "mode": "100644"
+    },
+    {
+      "path": "audit/xz-method.test.mjs",
+      "sha256": "a8106ce7f670018a313c18546776e1f887a95b83f011ea8fe414f887b7682f0a",
+      "mode": "100644"
+    }
+  ]
+}
