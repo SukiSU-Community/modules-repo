@@ -1,0 +1,512 @@
+# ---------------------------------------------------------------------------
+# 合并后重建索引（main 上的自动放行闭环）
+#
+# 这个 workflow 存在的理由：分支保护要求「进 main 必须过 PR、必须过 approve check」，
+# 而审核流水线不能再直接往 main 推索引提交（原因见 audit.yml 里 publish job 的长注释：
+# 往 PR 分支回写索引会同时踩上「新 sha 的 required check 还没跑完就无法合并」和
+# 「删除 pending/** 触发 synchronize 再审核一遍」，两个坑互锁）。
+#
+# 于是不变式变成：
+#   main 的唯一入口 = 合并一个过检的 PR
+#   索引 = main 内容的函数（本 workflow 生成改动，交给 App 开成 PR）
+#
+# 索引改动也走 PR 而不是直接 push，是因为 repo ruleset 不给 GitHub Actions 开 bypass：
+# Integration 型 actor 必须是 ruleset source / org 里安装的 App，"App" 又不是合法 actor_type。
+# 与其把某个 App 的凭据塞进 Actions（扩大凭据面），不如让「main 上的一切都来自一个过检的 PR」
+# 字面为真。
+#
+# ⚠️ 这个 workflow **不合并**索引 PR，也合不动：它的 run 不是那条 PR 的 pull_request 上下文，
+#    而 org 那道「不允许 Actions 创建/批准 PR」的开关同时管住了「在无关的 run 里合并 PR」，
+#    实测报 `GraphQL: Resource not accessible by integration (mergePullRequest)`。
+#    合并放在 audit.yml 的 merge-index 作业里 —— 同一个 token，但在正确的上下文里。
+#
+# 模板说明：这份 index.yml 的触发路径按「索引仓库根目录」写。
+# 放进 monorepo 时必须整体落在 <仓库前缀>/.github/workflows/ 下，且 paths 要加前缀
+# （contrib/repo/pending/** 等），否则 push 触发永远不会命中 —— 少了这一步，
+# audit.yml 只合并、没人重建索引，自动放行会静默停摆。
+# workflow_run 那一段不吃 paths 前缀（它按 workflow 名字匹配），所以两种布局都一样稳。
+#
+# 环为什么不会自转（纠正过一次说法，别再写回旧的）：
+#    以前这里写的是「PR 标题带 [skip ci]，squash 后的合并提交继承该标题」。实测不成立：
+#    `gh pr merge --squash` 的合并提交信息取的是**分支上那条提交**的信息（#19 合出来是
+#    `chore(index): rebuild after merge (#19)`，标题里的 [skip ci] 没跟过去），而那条提交恰恰
+#    必须干净 —— 提交信息带 skip 标记会让 GitHub 干脆不为这条 PR 创建任何 run（#16 的死法）。
+#    真正拦住自转的是两条结构条件：
+#      1. Actions 自己合出来的 push 不触发 workflow（GitHub 刻意切断 GITHUB_TOKEN 的链）；
+#      2. 就算触发了（人工合并那次就会，实测 push run 38070248065），索引合并提交对 pending
+#         只有删除，`--diff-filter=ACMR` 过滤后 changed_count=0，盖章/算索引/开 PR 整段跳过。
+#
+# 关键安全点：合并进 main 的 pending JSON 上**没有**审核章。章由本 workflow 盖，
+# 而盖之前必须回查证据 —— 查的是那次合并对应 PR 的 head sha 上名为 `approve` 的
+# check 的结论（由 scripts/publish-from-main.mjs 执行）。刻意不依赖以下任何一种：
+#   * PR 标签：有 triage 权限的人随手就能加一个 auto-approved；
+#   * PR 评论：正文里混着投稿者可控文本与模型产出；
+#   * 「分支保护肯定配好了」：配置是别人可以改的，而 check 结论改不了。
+#
+# name 连接点：approve（audit.yml 的 job 名 / publish-from-main.mjs 的 APPROVE_CHECK_NAME）。
+# ---------------------------------------------------------------------------
+
+name: Rebuild Index From Main
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'pending/**'
+      - 'json/modules.json'
+      - 'json/repo-state.json'
+      - 'scripts/build-index.mjs'
+      - 'scripts/auto-check.mjs'
+      - 'scripts/publish-from-main.mjs'
+      - 'scripts/auto-update.mjs'
+      - 'scripts/verify-repos.mjs'
+  # Actions 自己合出来的那次 push **不会**触发后续 workflow：GitHub 刻意不让
+  # 用 GITHUB_TOKEN 干的事再引发一条链。实测证据 —— 投稿 PR #4 由 publish 作业
+  # squash 合并进 main 之后，只有 pages 构建跑了，Rebuild Index From Main 一次都没启动。
+  # 所以「自动合并 → 重建索引」这一段必须靠 workflow_run 接上，它是官方留给这条链的口子。
+  # 附带的好处：workflow_run 跑的是**默认分支上的这份 YAML**，投稿者的 PR 改不动
+  # 「决定能不能进索引」的那段逻辑。
+  workflow_run:
+    workflows: ['Module Submission Audit']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: '按哪一次 main 上的提交来认定 PR（留空=本次推送；重试旧投稿时填那次的 sha）'
+        required: false
+      dry_run:
+        description: '只判定与盖章，不提交索引'
+        type: boolean
+        required: false
+        default: false
+      audit_run_id:
+        description: '审核流水线 run id（用于下载 module-audit-report 生成自动检查标签；留空会按 sha 反查 approve check）'
+        required: false
+
+# 串行：这个 job 写 main，两个并发 run 会互相踩索引文件与 pending 删除。
+# cancel-in-progress 必须是 false —— 中途取消会留下「runner 里已盖章、main 上未提交」的
+# 半截判断，而下一次 run 看到的还是旧的。
+concurrency:
+  group: index-main
+  cancel-in-progress: false
+
+permissions:
+  # contents 只要 read：这个 workflow 不再 git push（改动交给 App 写），
+  # 留着 write 等于揣着一把用不上的钥匙。
+  contents: read
+  checks: read         # 取 approve 的结论
+  actions: read        # 下载审核 run 的 module-audit-report artifact（生成自动检查标签）
+  pull-requests: write # 合并索引 PR + 把结果贴回 PR
+
+jobs:
+  index:
+    name: Stamp And Rebuild
+    runs-on: ubuntu-latest
+    # 由 workflow_run 触发时只跟「审核跑成功」的那次：审核红了的运行里没有获批准的投稿，
+    # 让它在 main 上扫一遍只会白白开一个空转的索引 PR。
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      # 要 diff-tree 出这一次提交改了哪些 pending，所以必须拿到那个提交本身；
+      # 但工作树（以及后面开索引 PR 的分支父提交）必须基于「此刻的 main」：
+      # 手工 dispatch 重试旧投稿时，目标提交可能落后于当前 main，如果分支从旧提交分叉，
+      # 期间 main 上合过的其他索引改动（例如自动更新）会让 json/modules.json 的
+      # lastUpdate 等行产生合并冲突，PR 直接变 CONFLICTING、根本跑不了检查。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 定位仓库结构与本次认定的提交
+        id: layout
+        shell: bash
+        env:
+          FORCE_PREFIX: ${{ vars.MODULE_REPO_PREFIX || '' }}
+          INPUT_SHA: ${{ github.event.inputs.sha }}
+          INPUT_AUDIT_RUN_ID: ${{ github.event.inputs.audit_run_id }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          PUSHED_SHA: ${{ github.event.after }}
+          HEAD_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PREFIX="$FORCE_PREFIX"
+          if [ -z "$PREFIX" ] && [ -d contrib/repo/pending ]; then PREFIX="contrib/repo"; fi
+          PENDING_DIR="${PREFIX:+$PREFIX/}pending"
+          echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+          echo "pending_dir=$PENDING_DIR" >> "$GITHUB_OUTPUT"
+          echo "index_file=${PENDING_DIR%pending}json/modules.json" >> "$GITHUB_OUTPUT"
+          echo "scripts_dir=${PENDING_DIR%pending}scripts" >> "$GITHUB_OUTPUT"
+
+          # dispatch 填的 sha 优先；push 用 after；其余兜到当前 head。
+          SHA="${INPUT_SHA:-${PUSHED_SHA:-$HEAD_SHA}}"
+          SHA="${SHA//[^0-9a-fA-F]/}"   # 只当十六进制串处理，外部文本不能进后面的命令
+          if [ "${#SHA}" -lt 40 ]; then echo "::error::拿不到合法的提交号"; exit 1; fi
+          git cat-file -e "${SHA}^{commit}" || { echo "::error::${SHA} 不在这个仓库里"; exit 1; }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+          # 找这次合并对应审核 run 的 id：workflow_run / 显式 dispatch 会直接给；
+          # push（人工合并）没给，就沿着 commit 上的 approve check 的 details_url 反查。
+          # 只当纯数字串用，拿不到就留空（自动检查标签会缺失，但不影响盖章主流程）。
+          AUDIT_RUN_ID="${INPUT_AUDIT_RUN_ID:-${WORKFLOW_RUN_ID:-}}"
+          if [ -z "$AUDIT_RUN_ID" ]; then
+            AUDIT_RUN_ID="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" --paginate \
+              --jq '.check_runs[] | select(.name=="approve" and .conclusion=="success") | .details_url' 2>/dev/null \
+              | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' | tail -n 1 || true)"
+          fi
+          AUDIT_RUN_ID="${AUDIT_RUN_ID//[^0-9]/}"
+          echo "audit_run_id=$AUDIT_RUN_ID" >> "$GITHUB_OUTPUT"
+
+          # 只认定「这一个提交带进 main 的、此刻仍然存在的 pending 文件」。
+          # 两个限制都是有意的：
+          #  * --diff-filter=ACMR 排除删除 —— 索引消费掉 pending 的那次提交全是删除，
+          #    把已删除的路径交给盖章脚本只会读不到文件而报错；
+          #  * 不做全目录扫描 —— main 上可能留着历史里没批下来的条目，按「最近一次合并
+          #    的批准」给它们盖章等于借章。
+          git diff-tree -r --no-commit-id --name-only --diff-filter=ACMR "$SHA" -- "$PENDING_DIR" \
+            | sed "s#^#${GITHUB_WORKSPACE}/#" > changed.txt || true
+          echo "changed_count=$(grep -c . changed.txt || true)" >> "$GITHUB_OUTPUT"
+          echo "本次提交带入/改动的 pending 文件："
+          cat changed.txt
+
+      - name: 下载审核报告（生成自动检查标签）
+        # 失败不拦索引重建：标签只是给用户看的参考，缺了就不显示，不能因此卡住上架。
+        if: steps.layout.outputs.changed_count != '0' && steps.layout.outputs.audit_run_id != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIT_RUN_ID: ${{ steps.layout.outputs.audit_run_id }}
+        run: |
+          set -euo pipefail
+          rm -rf audit-artifact
+          mkdir -p audit-artifact
+          gh run download "$AUDIT_RUN_ID" --repo "$GITHUB_REPOSITORY" -n module-audit-report -D audit-artifact
+          echo "自动检查摘要来源（audit run ${AUDIT_RUN_ID}）："
+          find audit-artifact -maxdepth 2 -type f | head -n 20
+
+      - name: 盖章（回查 approve 的结论）
+        id: stamp
+        # 本次认定的提交没带入任何 pending 时**不要**跑盖章：脚本把「没传 --changed」
+        # 理解成「不限范围 = 全部 pending」，而 workflow_run 触发之后 index.yml 会在每一次
+        # 审核成功后都跑一遍，于是某条只改了 workflow 的维护 PR 会拿自己那次 approve 的
+        # 结论，把 main 上所有还没消费的 pending 全部盖章 —— 借章。
+        # 老投稿要重试请用 workflow_dispatch 的 sha 输入，别靠这种巧合。
+        if: steps.layout.outputs.changed_count != '0'
+        # 未获批准时后面几步全部跳过，但结果仍要贴回 PR，所以这里不直接让 job 红；
+        # 判红留在最后一步。
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.layout.outputs.sha }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          PENDING_DIR: ${{ steps.layout.outputs.pending_dir }}
+          SCRIPTS_DIR: ${{ steps.layout.outputs.scripts_dir }}
+          DRY: ${{ github.event.inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          ARGS=(--pending "$PENDING_DIR" --sha "$SHA" --owner "$OWNER" --repo "$REPO"
+                --report publish-from-main.report.json)
+          # --changed 只在真有改动时传：不传 = 脚本按「全部 pending」处理，
+          # 而空列表会被它当成范围限制，一个都不盖。
+          if [ -s changed.txt ]; then
+            while IFS= read -r p; do
+              [ -n "$p" ] && ARGS+=(--changed "$p")
+            done < changed.txt
+          fi
+          # 把下载下来的审核报告交给盖章脚本：它只信报告 JSON，算出的标签随章写进条目。
+          if [ -d audit-artifact ]; then
+            ARGS+=(--audit-dir audit-artifact)
+          fi
+          if [ "${DRY:-}" = "true" ]; then ARGS+=(--dry-run); fi
+          node "$SCRIPTS_DIR/publish-from-main.mjs" "${ARGS[@]}"
+
+      - name: 合并进索引（build-index.mjs）
+        # id 必须是 build：最后一步要用 steps.build.outputs.build_rc 决定回帖里写
+        # 「已入索引 ✅」还是「有冲突 ⚠️」。漏了这个 id，BUILD_RC 恒为空、兜成 '0'，
+        # 于是每次冲突都会被说成成功 —— 正是下面 PIPESTATUS 注释要避免的那种错。
+        id: build
+        if: steps.stamp.outcome == 'success'
+        shell: bash
+        env:
+          PENDING_DIR: ${{ steps.layout.outputs.pending_dir }}
+          INDEX_FILE: ${{ steps.layout.outputs.index_file }}
+          SCRIPTS_DIR: ${{ steps.layout.outputs.scripts_dir }}
+        run: |
+          set -euo pipefail
+          set +e
+          # --consume 清掉已合并的 pending：不清它们就永久留在仓库里、每次重跑重复处理。
+          # 安全前提：build-index.mjs 在有冲突/非法条目时自己跳过删除，不会在冲突未解决时丢数据。
+          node "$SCRIPTS_DIR/build-index.mjs" --pending "$PENDING_DIR" --index "$INDEX_FILE" --consume 2>&1 | tee build-index.log
+          # 管道里 $? 拿到的是 tee 的退出码，必须用 PIPESTATUS[0] 取 node 自己的，
+          # 否则 BUILD_RC 恒为 0，回帖会把「有冲突」说成「已入索引」。
+          echo "build_rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          set -e
+
+      - name: 校验索引（validate-index.mjs）
+        if: steps.stamp.outcome == 'success'
+        shell: bash
+        env:
+          INDEX_FILE: ${{ steps.layout.outputs.index_file }}
+          SCRIPTS_DIR: ${{ steps.layout.outputs.scripts_dir }}
+        run: |
+          set -euo pipefail
+          # 宁可不进索引，也不进坏索引：过不了校验就不提交。
+          node "$SCRIPTS_DIR/validate-index.mjs" "$INDEX_FILE"
+
+      # -------------------------------------------------------------------
+      # 开索引 PR：AUTO_PR_TOKEN（fine-grained PAT）直开优先，Worker /rebuild-index 显式兜底。
+      #
+      # 为什么不能直接用 Actions 自带 GITHUB_TOKEN `gh pr create`（两条都是实测撞上的）：
+      #   1. org `SukiSU-Community` 禁止 GitHub Actions 创建/批准 PR：
+      #      `pull request create failed: GraphQL: GitHub Actions is not permitted to
+      #      create or approve pull requests`，仓库级同名开关 PATCH 返回 409
+      #      「The organization does not allow ...」；
+      #   2. GITHUB_TOKEN 写的提交**不触发** pull_request 检查：Actions 推上来的索引分支
+      #      开成 PR 后 `no checks reported`（`gh pr checks` 空），而人工补一个自己名下的
+      #      提交后检查立刻跑。没有 `approve`，ruleset 就永远不放行合并 —— 索引 PR 卡成死局。
+      #
+      # 现在的首选是 AUTO_PR_TOKEN（一个只授 modules-repo Contents + Pull requests
+      # 读写的 fine-grained PAT）：它以 PAT 所属身份写分支、开 PR，提交与 PR 都像普通用户
+      # 一样触发 audit/derive/approve，绕开上面两道限制。旧的 Worker GitHub App 链路
+      # （WORKER_URL + REBUILD_TOKEN → POST /rebuild-index）保留为显式兜底，端点下线前不删。
+      #
+      # 环不会自转：标题带 [skip ci]（PAT 链路在提交信息里剥除该标记，只留在 PR 标题；
+      # Worker 端还会兜底补一次），squash 后的合并提交继承它。
+      # -------------------------------------------------------------------
+      - name: 开索引 PR（AUTO_PR_TOKEN 直开优先，Worker 兜底）
+        id: openpr
+        if: steps.stamp.outcome == 'success' && github.event.inputs.dry_run != 'true'
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+          INDEX_FILE: ${{ steps.layout.outputs.index_file }}
+          PENDING_DIR: ${{ steps.layout.outputs.pending_dir }}
+          SCRIPTS_DIR: ${{ steps.layout.outputs.scripts_dir }}
+          SHA: ${{ steps.layout.outputs.sha }}
+          # 首选通道：fine-grained PAT（modules-repo Contents + Pull requests 读写）
+          AUTO_PR_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
+          # 兜底通道（PAT 未配置时使用）：Worker /rebuild-index
+          WORKER_URL: ${{ vars.SUBMIT_WORKER_URL }}
+          # 走 env 不走命令行：命令行参数会出现在 runner 的进程列表与日志回显里
+          REBUILD_TOKEN: ${{ secrets.REBUILD_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 没有变化就不开 PR —— 空 PR 会让「每个索引改动都来自 PR」这条叙事变脏。
+          if git diff --quiet HEAD -- "$INDEX_FILE" "$PENDING_DIR" \
+             && [ -z "$(git status --porcelain -- "$INDEX_FILE" "$PENDING_DIR")" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "索引与 pending 都没有变化，不开 PR。"
+            exit 0
+          fi
+          # 两条通道至少要有一条：PAT 齐全，或 Worker 地址 + REBUILD_TOKEN 齐全。
+          if [ -z "${AUTO_PR_TOKEN:-}" ] \
+             && { [ -z "${WORKER_URL:-}" ] || [ -z "${REBUILD_TOKEN:-}" ]; }; then
+            echo "::error::没有可用的索引 PR 通道，二选一配置："
+            echo "::error::  1) secrets.AUTO_PR_TOKEN：fine-grained PAT（modules-repo 的 Contents + Pull requests 读写），推荐；"
+            echo "::error::  2) vars.SUBMIT_WORKER_URL + secrets.REBUILD_TOKEN：Worker /rebuild-index 兜底。"
+            echo "::error::索引没更新，但改动已算好：配上后重跑本 workflow（或 dispatch 填 sha）即可。"
+            exit 1
+          fi
+          BRANCH="index/rebuild-${RUN_ID}"
+          # 分支父提交用当前检出的 main（也就是这份工作树算改动时的基线），不是目标投稿的
+          # 合并提交 SHA：两者在「目标提交之后 main 又前进过」时不同，用旧 SHA 分叉会让
+          # 索引 PR 与当前 main 冲突。目标 SHA 只负责认定本次带入了哪些 pending。
+          BRANCH_BASE_SHA="$(git rev-parse HEAD)"
+          # --worker 仅在 AUTO_PR_TOKEN 缺失时被脚本使用（Worker 兜底）；PAT 模式下忽略。
+          node "$SCRIPTS_DIR/open-index-pr.mjs" \
+            --root "$GITHUB_WORKSPACE" \
+            --worker "$WORKER_URL" \
+            --branch "$BRANCH" \
+            --base-sha "$BRANCH_BASE_SHA" \
+            --out-file pr-url.txt \
+            --body "$(cat <<'BODY'
+          索引重建，由 `Rebuild Index From Main` 生成；默认经 `AUTO_PR_TOKEN`（fine-grained PAT）直开，未配置时由投稿 Worker 的 GitHub App 兜底写出。
+
+          审核章的证据不在这里，而在被合并的那个投稿 PR 上：`approve` check 在其
+          head sha 上为 success。要复核就顺着 pending 条目里的 `audit.verify` 命令查。
+
+          本 PR 的内容必须是 `build-index.mjs` 对 base 的推导结果 —— `derive` 步骤会自己
+          重算一遍并逐字段比对；对不上就判红。人工想改索引请改代码或走 revoke 流程，
+          不要手改 `json/modules.json`。
+          BODY
+          )"
+          URL=$(cat pr-url.txt)
+          echo "pr_url=$URL" >> "$GITHUB_OUTPUT"
+          echo "pr_number=${URL##*/}" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+      - name: 等索引 PR 过检（只观察，合并由它自己的 run 做）
+        if: steps.openpr.outputs.has_changes == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.openpr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid)
+
+          # 先有界地等 check runs **出现**，再 --watch：PR 刚建出来的那几秒列表是空的，而
+          # `gh pr checks --watch` 碰到空列表是立刻退出 1，不会等第一个 check 冒出来。
+          # 实测 run 38068977342 —— 索引 PR #16 建好后 0.9 秒这一步就报
+          # `no checks reported` 红掉了，而 checks 本身后来是会在的。
+          DEADLINE=$((SECONDS + 300))
+          while :; do
+            HAVE=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" --jq .total_count 2>/dev/null || echo 0)
+            if [ "${HAVE:-0}" -gt 0 ]; then break; fi
+            if [ "$SECONDS" -ge "$DEADLINE" ]; then
+              echo "::error::索引 PR #${PR_NUMBER}（${HEAD_SHA:0:8}）上 5 分钟没有任何 check：approve 不会出现，因此也不会被合并。"
+              echo "::error::先看那次提交的信息里有没有 [skip ci] 之类的标记 —— 它会让 GitHub 干脆不为这条 PR 创建任何 workflow run。"
+              exit 1
+            fi
+            sleep 10
+          done
+
+          # 任何一个 required check 失败都会让这里非 0 退出：本 run 红、PR 留着给人看，
+          # 而不是「静默合了一个没过检的索引改动」。合并本身在 audit.yml 的 merge-index 作业里。
+          gh pr checks "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --watch --interval 15
+
+          # watch 只覆盖它当时看到的那些 check，而 approve 是链尾的 job；放行判据始终是
+          # 「approve 在这个 head sha 上为 success」，所以直接查它的结论再报状态。
+          APPROVE=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" \
+            --jq '.check_runs[] | select(.name=="approve") | .conclusion' | tail -1)
+          if [ "${APPROVE:-}" != "success" ]; then
+            echo "::error::approve 在 ${HEAD_SHA:0:8} 上的结论是「${APPROVE:-未上报}」，索引 PR 不会被合并。"
+            exit 1
+          fi
+          echo "索引 PR #${PR_NUMBER} 已过检；合并由它自己那条 run 的 merge-index 作业完成。"
+
+      # 清理上一轮留下的孤儿索引 PR：分支名 `index/rebuild-<run_id>`，新一轮重建开出
+      # 新分支后，旧的 open PR 就是没人再复核的堆积物。只关「非本次 run」的 open 索引 PR，
+      # 不动当前分支；失败只告警，不影响主流程（分支删除需要 contents 写权限，本 workflow
+      # 只有 read，故只关 PR、不删分支，遗留分支留待人工/后续权限清理）。
+      - name: 关闭上一轮遗留的孤儿索引 PR
+        if: steps.openpr.outputs.has_changes == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          RUN_BRANCH="index/rebuild-${RUN_ID}"
+          orphans="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --json number,headRefName --limit 100 \
+            | node -e '
+              const fs=require("fs");
+              const all=JSON.parse(fs.readFileSync(0,"utf8"));
+              const cur=process.env.RUN_BRANCH;
+              const orphans=all.filter((p)=>/^index\/rebuild-\d+$/.test(p.headRefName) && p.headRefName!==cur);
+              process.stdout.write(orphans.map((p)=>String(p.number)).join("\n"));
+            ' || true)"
+          for n in $orphans; do
+            [ -z "$n" ] && continue
+            echo "::notice::关闭孤儿索引 PR #${n}（已被新一轮重建取代）。"
+            gh pr close "$n" --repo "$GITHUB_REPOSITORY" \
+              --comment "上一轮 `Rebuild Index From Main` 遗留的孤儿索引 PR；新一轮重建已开出新分支，旧 PR 内容已被取代，关闭以免堆积。" \
+              || echo "::warning::关闭孤儿索引 PR #${n} 失败（不影响本次索引重建），可人工处理。"
+          done
+
+      - name: 把结果贴回 PR
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          STAMP_OUTCOME: ${{ steps.stamp.outcome }}
+          BUILD_RC: ${{ steps.build.outputs.build_rc }}
+          SHA: ${{ steps.layout.outputs.sha }}
+        with:
+          script: |
+            const fs = require('fs');
+            let rep = {};
+            try { rep = JSON.parse(fs.readFileSync('publish-from-main.report.json', 'utf8')); } catch {}
+            if (!rep.pr) {
+              // 反查不到 PR 时只在本 run 里说明，不去猜该通知谁。
+              core.notice('report 里没有 PR 号，跳过回帖；原因见上一步日志。');
+              return;
+            }
+            if (process.env.STAMP_OUTCOME === 'success' && rep.reason === 'no-pending') return;
+
+            const log = fs.existsSync('build-index.log') ? fs.readFileSync('build-index.log', 'utf8') : '';
+            const MAX = 20000;
+            let body;
+            if (process.env.STAMP_OUTCOME !== 'success') {
+              body = `## 索引未更新\n\n`
+                + `这次合并带进 \`main\` 的 pending 条目**没有**被盖审核章，因此不会进正式索引。\n\n`
+                + `- 原因：${rep.reason || '(publish-from-main 没给原因，见该 run 日志)'}\n`
+                + `- 认定的提交：\`${process.env.SHA}\`\n\n`
+                + `要么让该 PR 上名字为 \`approve\` 的 check 变成 success 后重跑本 workflow。`
+                + `这里不做「看起来像通过了就盖」。\n\n`
+                + `（2026-10-26 起没有「人工双签盖章」这条路：本站只有机器审核，判据见 GOVERNANCE.md`
+                + ` 第 2 节。approve 不是 success 就等于这一发没有结论，而不是「等人来签」。）`;
+            } else {
+              const rc = process.env.BUILD_RC || '0';
+              body = `## 索引已重建\n\n`
+                + `- 盖章依据：\`approve\` check 在 \`${rep.headSha || process.env.SHA}\` 上为 success（PR #${rep.pr}）\n`
+                + `- 盖章的 id：${(rep.ids || []).map((x) => '`' + x + '`').join('、') || '（无新条目）'}\n`
+                + `- build-index.mjs 退出码：\`${rc}\`${rc === '0' ? ' ✅' : ' ⚠️ 有冲突/非法条目，见下面输出'}\n\n`;
+              if (log) {
+                body += `<details><summary>build-index.mjs 输出</summary>\n\n\`\`\`\n`
+                  + (log.length > MAX ? log.slice(0, MAX) + '\n…（已截断）' : log) + '\n```\n</details>';
+              }
+            }
+            await github.rest.issues.createComment({
+              issue_number: rep.pr, owner: context.repo.owner, repo: context.repo.repo, body,
+            });
+
+      # 只要盖章这一步没成功（failure / cancelled 都算），本 run 就标红：
+      # 只认 failure 会漏掉 cancelled（runner 中断 / 被取消）那一档，结果是「索引没重建、
+      # run 看起来不是失败」。下游 build/validate/openpr 的闸同样只认 success。
+      #
+      # 例外：本次认定的提交根本没带入 pending（changed_count == 0）时，盖章步骤本来就被
+      # 上面的 if 跳过 —— 那是「没有要盖的章」，不是「该盖而被拒」。workflow_run 会在每一次
+      # 审核成功的 run 之后触发本 workflow（包括只改 workflow/脚本的维护 PR），push 到 main
+      # 也一样会进来，不排除这一格的话每次都会标红一个「未获批准」的假失败。
+      - name: 未获批准时让本 run 红
+        if: steps.stamp.outcome != 'success' && steps.layout.outputs.changed_count != '0'
+        shell: bash
+        run: |
+          echo "::error::publish-from-main 拒绝盖章（stamp 结局：${{ steps.stamp.outcome }}）：原因见上一步与 PR 上的说明。"
+          echo "模块不会进正式索引 —— 这不是可以忽略的告警。"
+          exit 1
+
+  # -------------------------------------------------------------------------
+  # 「这一发没重建索引」必须有人看得见 —— 这是本项修复的另一半。
+  #
+  # 正常路径：投稿 PR 合并成功后，audit.yml 的 publish 会**显式 dispatch** 本 workflow
+  #（gh workflow run，带合并提交作为 sha）。为什么不能只靠 push / workflow_run 自动接，那边写了原因；
+  # 一句话：用仓库 GITHUB_TOKEN 干的事不会触发新的 workflow run，而 workflow_dispatch 是官方明列的
+  # 例外，所以合并侧必须自己叫这一声。
+  #
+  # 但上面那个 job 的 if 会在「审核 run 的结论不是 success」时整条跳过（跳过本身是安全的：
+  # 不盖章、不改索引、不开 PR，什么都不做）。危险的不是跳过，而是**跳过不留痕**：
+  # 界面上只多一个 skipped，没人能从中看出「这个模块合进 main 了、索引却没人重建」。
+  # 所以这里补一个只做说明的作业，把后果与人工兜底命令原样打进日志（::notice::）。
+  #
+  # 这一格**故意不做补偿动作**：补偿已经在合并侧做了。在这里再 dispatch 一次会开出第二条索引 PR ——
+  # Worker 那边的幂等键是分支名，而分支名带 run id（index/rebuild-<run_id>），两次触发必然是两条分支、
+  # 两个内容相同的 PR，各自还要跑一整轮审核与 AI 复核。
+  explain-skip:
+    name: 说明：这一发没重建索引（留痕）
+    runs-on: ubuntu-latest
+    # 与 jobs.index 的闸互斥：那边只在「不是 workflow_run，或结论是 success」时才跑。
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion != 'success'
+    steps:
+      - name: 把「索引没重建」的后果与兜底命令打进日志
+        shell: bash
+        env:
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          echo "::notice::上游「Module Submission Audit」这次 run 的结论是「${CONCLUSION:-未知}」（${RUN_URL:-无链接}），本次索引重建没有走 workflow_run 那条路（跳过 = 没盖章、没改索引、没开 PR）。"
+          echo "::notice::跳过不等于索引不需要重建：合并过的投稿正常由 publish 里「确保索引重建被触发」那一步显式 dispatch 负责，请去 Actions 里确认对应的 Rebuild Index From Main run 是绿的。"
+          echo "::notice::只有在「合并成功之后、那一步 dispatch 之前这次 run 就被取消/终止」的窗口里才会真的漏一次，人工兜底：gh workflow run index.yml -R ${GITHUB_REPOSITORY}（不带 sha 时它取 main 的当前 head，也就是那次合并提交）"
+

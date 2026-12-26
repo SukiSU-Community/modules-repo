@@ -1,0 +1,2758 @@
+# 模块投稿安全审核流水线（模板）
+#
+# ⚠️ 这是模板。落地办法：复制到索引仓库的 .github/workflows/audit.yml。仓库里那份生效副本与
+#    这里只差开头 4 行标题，两边必须一起改 —— 对齐由 repo/test/verify-pending-proof.test.mjs 钉住，不一致就红。
+#
+# 触发：**每一个** PR 都要跑（不能加 paths 过滤，原因见下面 on: 里的说明）。
+#
+# ⚠️ 关键前提：Worker 开的 PR 里**只有元数据 JSON**（pending/<id>/<versionCode>.json），
+#    zip 本体在 GitHub Release asset 上（见 contrib/worker/src/index.ts openPendingPr）。
+#    所以本流水线不能靠 `git diff --name-only -- '*.zip'` 找待审 zip —— 那样永远找不到。
+#    正确顺序是：定位新增的 pending/**/*.json -> 读里面的 zipUrl（或 releaseTag+assetName）
+#    -> 下载 zip -> 再交给 scan.mjs 扫描。
+#
+# 路径约定：本模板在两种不同的落地形态下都要能跑，所有路径统一由 REPO_PREFIX 推导：
+#   1. 索引仓库（pending/ 在仓库根）              -> REPO_PREFIX 为空
+#   2. 当前 monorepo（索引仓库在 contrib/repo/）  -> REPO_PREFIX=contrib/repo
+# 用 vars.MODULE_REPO_PREFIX 覆盖，或让下面的探测逻辑自己认。
+#
+# 分流判据（2026-10-21 换轴：设计文档 §2 / §4 / §13.5；等级不再当判决）：
+#   命中上架拦截名单（**任一**包；静态 13 条 ∪ 组合判据 ∪ AI 恶意结论且引用逐字复验过）-> block，不进索引
+#   名单外的一切，含 root 模块正当功能本身那批 high                        -> auto-approved，自动合入索引
+#   判据是**二值**（2026-10-26 去人工化，契约 §1.1）：只有 block 与 auto-approve 两值。
+#   曾经的 request-review 态在 CI 里的后果与 block 完全一样（approve 红、PR 挂着、没人能签），
+#   而那个「人」从来没有存在过 —— 它挡住的唯一东西是版本更新（update 一律落这一档，
+#   等于把更新入口关死）。这一态连同 needs-human-review 标签已整个删除。
+#   **update 与 first 判据完全等价**，不做跨版本差异比对：机器判的是这一包本身。
+#   判据自己跑不成（我们的故障）另打 audit-broken，PR 保持 open —— 不拿自家故障关别人的 PR。
+#   等级、覆盖读数、能力读数在新模型里只是**标注**（随报告与评论公示），不再决定上不上架。
+#   措辞纪律：拦下说的是「命中名单」这件事，等级高不等于恶意；没命中也不代表「查过了没事」。
+#   审核不通过的内容绝不出现在正式索引里。
+#
+# AI 安全员（Task 6.1）：QCA 四件（QODER_PAT / QCA_AGENT_ID / QCA_AGENT_VERSION /
+# QCA_ENVIRONMENT_ID）**齐了才发这一发**，缺任何一件逐包写 disabled 且不调用脚本 ——
+# 少配一项不退化成「用 latest」，也不整步不跑（那正是「绿勾 + 这一层根本没参与」的形态）。
+# 送出去的是**整包原文**：「只送结构化投影」那层输入侧防护由用户 2026-10-13 撤销（D5b），
+# 所以投稿者可控的文本会进模型 —— 这是本流水线的前提，不是疏漏。防注入整个搬到输出侧，
+# 三根柱子缺一根这道闸就是可被投稿者遥控的：
+#   ① AI 只能抬级、永远无权放行（D3）：注入成功的最好结果是队列变长；
+#   ② schema 严格校验 + 每条 file/line/quote 逐字对上「送出去的那一份」原文（D4），
+#      任一条不合格整份不采信，而不是丢掉那一条继续盖章；
+#   ③ 模型的自由文本进 PR 评论前封条数与单条长度（分流决策里，改这一步时必须保留）。
+# 五种状态（disabled / ok / failed / untrusted / over-budget）由 AI 步逐包写进
+# audit-out/ai-<zip basename>.status，由「分流决策」消费（2026-10-26 契约 §2 定下失效方向）：
+#   disabled           -> **降级放行**：模型后端未配置（开关 off / 凭据缺一），只走静态名单，
+#                         等级不动，ai_status=degraded，PR 正文与回执明写「本次 AI 安全员未参与」
+#                         —— 不是「AI 看过并同意」；
+#   failed             -> 拒该包（模型调用失败 / 输入读不到 / 产物写不出去）：这一发没有可采信
+#                         读数，与 untrusted / over-budget 同档，action=block / label=auto-rejected；
+#                         「没跑成」不是「看过了没事」，也不是「后端没配」；
+#   untrusted          -> 拒该包（判据不可采信），action=block / label=auto-rejected；
+#   over-budget        -> 拒该包（没看全），同上；「没看全」不是「看过了没事」；
+#   ok                 -> 参与 raiseLevel 抬级。
+# 「判据自己跑不成」才是整步红（label=audit-broken），与上面五态是两件事。
+# 判自动放行的判据全仓只有一份（audit/risk-rules.mjs 的 classifyMalice + decide）：分流那一步 import 它，
+# 不在这里抄第二份；AI 步自己也不产出 action —— 它只写等级读数与那份「恶意结论 + 引用逐字复验结果」，
+# 名单上 AI 那一支的 ∪ 发生在分流（§0 第 1 条：静态 ∪ AI 恶意结论，两边都只有拒的权力）。
+
+name: Module Submission Audit
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    # 这里**不能有 paths 过滤**，它是被一次真实的卡死换来的：配了 required_status_checks
+    # （context=approve）之后，「这个 check 从来没跑过」和「它失败了」对 GitHub 是同一件事
+    # —— PR 永远 BLOCKED。而带 paths 的版本只认 pending/**、json/**，于是改 scripts/ 或
+    # 文档的维护 PR 根本不会触发审核：PR #5 就是这样卡住的
+    # （gh pr checks 5 → no checks reported；gh pr view → mergeStateStatus BLOCKED）。
+    # 结论：approve 必须在**每一个** PR 上都存在。非投稿的 PR 由 locate 输出 found=false、
+    # approve 走「没有待审投稿内容 → 无批准事项」那条分支放行，而不是靠不触发来放行。
+    #
+    # 反过来，json/** 的改动绝不能因为「没有投稿内容」就直接放行 —— 手抄 json/modules.json
+    # 正是要挡的路径，它走 kind/derive 两步的推导判定（见 approve 里的先后顺序）。
+  workflow_dispatch:
+    inputs:
+      zip:
+        description: '要扫描的模块 zip 路径（留空则按 PR 的 pending/*.json 自动定位）'
+        required: false
+        type: string
+
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  # 索引 PR 的批准证据要从 check runs 里取（verify-index-pr.mjs 复用
+  # publish-from-main 的 findPrForCommit），且 autoCheck 要从批准那次审核 run 的
+  # module-audit-report artifact 复算，所以 checks 和 actions 都要只读权限。
+  checks: read
+  actions: read
+  issues: write
+
+jobs:
+  audit:
+    name: Scan & Triage
+    runs-on: ubuntu-latest
+    outputs:
+      risk: ${{ steps.triage.outputs.risk }}
+      action: ${{ steps.triage.outputs.action }}
+      label: ${{ steps.triage.outputs.label }}
+      change_type: ${{ steps.triage.outputs.change_type }}
+      needs_human_review: ${{ steps.triage.outputs.needs_human_review }}
+      # 契约 §2 / §3.5：ok / degraded / rejected 三值。degraded 表示「AI 层没参与，
+      # 只过了静态恶意名单」，评论与回执要明写那一句；rejected 表示有包判据不成立、按拒处理。
+      ai_status: ${{ steps.triage.outputs.ai_status }}
+      module_id: ${{ steps.triage.outputs.module_id }}
+      module_version: ${{ steps.triage.outputs.module_version }}
+      reasons: ${{ steps.triage.outputs.reasons }}
+      # found=false 表示「这个 PR 里没有待审投稿内容」（比如只是删除 pending，
+      # 或改的是 scripts/docs）。它必须和「审过但不通过」区分开：前者没有批准事项，
+      # 后者才有 —— 混在一起会让维护类 PR 永远卡在一个不会变绿的 required check 上。
+      found: ${{ steps.locate.outputs.found }}
+      # 索引重建 PR 走的是另一条判据：内容必须由 base 推导得出（见 kind/derive 两步）。
+      index_pr: ${{ steps.kind.outputs.index_pr }}
+      index_derived: ${{ steps.derive.outputs.derived }}
+      # 动了处置台账的 PR 是第三种形状：既不是「索引重建」也不是「没有内容要判」，而是一次人的决定。
+      # 这两个必须分开导出 —— 合成一个就会退成「台账改动也算索引 PR」，那正是 2026-10-17 复现打穿的形状。
+      ledger_pr: ${{ steps.kind.outputs.ledger_pr }}
+      ledger_sealed: ${{ steps.derive.outputs.sealed }}
+      # 台账 PR 的提交人准入结论（见「台账 PR 的提交人准入（与投稿 PR 同等）」那一步）。
+      # approve 的台账支要读它：actor 不在白名单 ⇒ 即便机器章齐也不许给绿。
+      # 非台账 PR 时那一步被跳过、这个 output 是空 —— approve 只在 LEDGER_PR=true 时读它，
+      # 而那时它必然已经写成 true/false（写不到就 red，fail closed）。
+      ledger_actor_ok: ${{ steps.ledgeractor.outputs.ok }}
+      # 逐字复核的结论（`{ "<章指向的 commit>": {ok, summary|reason} }`）。
+      # 两个 job 不共享工作区，而 merge-index 那一次重推导同样要读它 —— 所以经 job output 传。
+      # 走 base64：reason 里有**投稿方可控的文字**（条目名、路径、错误第一行），
+      # 直接当 key=value 导出就等于给那条字符串一次往 GITHUB_OUTPUT 里再塞一个 output 的机会。
+      ledger_reviews_b64: ${{ steps.report.outputs.reviews_b64 }}
+      # 处置台账（下架/黑名单）在 CI 侧的那一道：hit / clear（见 dispose 步）。
+      disposition: ${{ steps.dispose.outputs.hit }}
+      disposition_reason: ${{ steps.dispose.outputs.why }}
+    steps:
+      - name: Checkout PR 分支
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 复验缓存 `json/repo-state.json` 决定徽章真伪：它说某模块「仓库已验」，
+      # build-index 就把 repoVerified 投影进 modules.json。复验 / 自动更新两条合法路线
+      # 由 scripts/open-pr.mjs 用 AUTO_PR_TOKEN 直开 PR（PAT 身份；未配置时兜底 Worker
+      # GitHub App，见 scripts/verify-repos.mjs、auto-update.mjs），但人也能在 PR 里手改
+      # ——所以这里先堵住「非白名单账号改 state」这条路；PAT 所属账号也要加进
+      # SUBMISSION_PR_ACTORS（见 README「自动 PR 作者白名单」）。
+      # 这不是完整信任根（直接 push main 仍绕过 PR），但它把「开个 PR 就能伪造徽章」
+      # 这条最容易走的路关掉了；后续若要更强，得让 audit 对 state 每条声明重新核 GitHub。
+      # 白名单与投稿 PR（proof 步）同源：vars.SUBMISSION_PR_ACTORS，默认 App 登录名；
+      # 按空白 / 逗号拆分，忽略大小写。App bot 真实登录名需线上核实（见 04 报告 F1）。
+      - name: 只允许白名单机器人改 repo-state
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ALLOW: ${{ vars.SUBMISSION_PR_ACTORS || 'sukisu-module-submissions[bot]' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qx 'json/repo-state.json'; then
+            if [ -z "${PR_AUTHOR:-}" ]; then
+              echo "::error::读不到这条 PR 的提交人（github.event.pull_request.user.login 为空）—— repo-state 准入判定 fail closed。"
+              exit 1
+            fi
+            ACTOR_LOW="$(printf '%s' "$PR_AUTHOR" | tr '[:upper:]' '[:lower:]')"
+            HIT=""
+            while IFS= read -r entry; do
+              entry="$(printf '%s' "$entry" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+              [ -n "$entry" ] || continue
+              if [ "$entry" = "$ACTOR_LOW" ]; then HIT="$entry"; break; fi
+            done <<< "$(printf '%s' "${ALLOW:-}" | tr ',' '\n' | tr ' ' '\n')"
+            if [ -z "$HIT" ]; then
+              echo "::error::json/repo-state.json 是复验缓存，只能由白名单账号修改；手改会被拒。"
+              echo "::error::这条 PR 的提交人：${PR_AUTHOR}"
+              echo "::error::白名单（vars.SUBMISSION_PR_ACTORS，默认 sukisu-module-submissions[bot]）：${ALLOW:-<空>}"
+              exit 1
+            fi
+            echo "[state-actor] repo-state 提交人 ${PR_AUTHOR} 命中白名单（${HIT}）。"
+          fi
+
+      # 自动检查回填是「旧模块的标签事实表」，不是投稿内容；它不能由任意投稿账号改，
+      # 否则外部 PR 只要把旧模块的 high 改成 low、再配一份忠实推导的索引，就能洗白标签。
+      # 准入：仓库成员（OWNER/MEMBER/COLLABORATOR，事件载荷自带的亲属关系）或 vars.LEDGER_PR_ACTORS。
+      - name: 只允许白名单账号改自动检查回填
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_ASSOC: ${{ github.event.pull_request.author_association }}
+          ALLOW_MAINTAINERS: ${{ vars.LEDGER_PR_ACTORS || '' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qx 'json/auto-check-backfill.json'; then
+            if [ -z "${PR_AUTHOR:-}" ]; then
+              echo "::error::读不到这条 PR 的提交人（github.event.pull_request.user.login 为空）—— 自动检查回填准入判定 fail closed。"
+              exit 1
+            fi
+            ACTOR_LOW="$(printf '%s' "$PR_AUTHOR" | tr '[:upper:]' '[:lower:]')"
+            HIT=""
+            case "${PR_ASSOC:-}" in
+              OWNER|MEMBER|COLLABORATOR) HIT="仓库成员（${PR_ASSOC}）" ;;
+            esac
+            if [ -z "$HIT" ]; then
+              while IFS= read -r entry; do
+                entry="$(printf '%s' "$entry" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+                [ -n "$entry" ] || continue
+                if [ "$entry" = "$ACTOR_LOW" ]; then HIT="$entry"; break; fi
+              done <<< "$(printf '%s' "${ALLOW_MAINTAINERS:-}" | tr ',' '\n')"
+            fi
+            if [ -z "$HIT" ]; then
+              echo "::error::json/auto-check-backfill.json 是旧模块自动检查标签的回填表，只能由仓库成员/维护者修改；外部 PR 改它不是人工审核范围。"
+              echo "::error::这条 PR 的提交人：${PR_AUTHOR}（author_association=${PR_ASSOC:-<空>}）"
+              exit 1
+            fi
+            echo "[backfill-actor] auto-check-backfill 提交人 ${PR_AUTHOR} 命中白名单（${HIT}）。"
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ---------------------------------------------------------------
+      # 0. 把「决定结论的东西」钉回 base 版本
+      #
+      #    为什么必须有这一步：上面那次 checkout 拿的是 PR 分支，而 scan.mjs /
+      #    risk-rules.mjs / build-index.mjs / json/modules.json 全都从这棵工作树里读。
+      #    于是「谁能往 PR 里塞一份改过的扫描器」= 「谁能决定自己的风险等级」。
+      #    外部投稿人今天塞不进来（Worker 的 PR 只写一个 pending JSON，
+      #    sanitizeSegment 也挡住了路径穿越），但这个闸要开放给公开招募的贡献者 ——
+      #    只要给某人 write，他就有了在同一 PR 里替换扫描器的能力。
+      #
+      #    同样致命的还有 json/modules.json：changeType 靠它判「首次收录 / 版本更新」，
+      #    而「版本更新不自动放行」正是防「fork 热门模块加几行恶意代码伪装成更新」
+      #    的唯一一道防线。索引取自 PR 分支，就等于让投稿人自己声明这是首次收录。
+      #
+      #    做法是 scripts/ 与 json/ 两棵树从 base 的 commit 恢复；audit/ 整棵删掉，
+      #    随后只从受保护的 audit-bundle 分支取（见下一步，§14.1 C1）——
+      #    PR 新塞进来的任何扫描器都活不过这个 rm。
+      #    pending/ 保持来自 PR（那才是要审的投稿内容）。
+      # ---------------------------------------------------------------
+      - name: 把扫描器、合并逻辑与索引钉回 base 版本
+        id: pin
+        # 只在 PR 上钉 base：这一步要防的是「投稿自带一份扫描器」，而它需要 base_ref 才有对象。
+        # workflow_dispatch 是维护者做线上验证的那条路（触发它要 write 权限，投稿者拿不到）：
+        # 跑的就是被触发那个 ref 自己那份扫描器，「自带扫描器」这个问题在它身上不存在；
+        # zip 由 inputs.zip 直接给，凭据复核那一步同样只挂 PR，所以 dispatch 既不查凭据、
+        # 也不读 pending，不会假绿。合并那一步的准入（action == 'auto-approve'）一概不动。
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          EXPECTED_BASE: ${{ vars.BASE_BRANCH || 'main' }}
+        run: |
+          set -euo pipefail
+
+          # 闸门一：base 必须是约定的那条分支。允许 PR 指向任意分支，就等于
+          # 允许「以一份没人看的分支为基准」来跑审核。
+          if [ "$BASE_REF" != "$EXPECTED_BASE" ]; then
+            echo "::error::PR 的 base 是 '$BASE_REF'，而审核只认 '$EXPECTED_BASE'。请改 base 后重开。"
+            exit 1
+          fi
+
+          git fetch --no-tags --depth=200 origin "$BASE_REF"
+          BASE_SHA="$(git rev-parse "origin/$BASE_REF")"
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+          # 闸门二：把「当前 base」合进工作树，合不动才算问题。
+          #
+          # 这里原来写的是 `git merge-base --is-ancestor origin/main HEAD`（PR 必须已经
+          # 包含当前 main）。它在真实流量上是死结：main 会被机器人自己推进（索引重建 PR
+          # 也是合进 main），于是任何一条「提交后才过了几分钟」的投稿 PR 都会变成
+          # 「不是 origin/main 的后代」——PR #4 重跑时就死在这句话上，而投稿者是个只能
+          # 开单文件 PR 的机器人，它不会 rebase，模块就永远进不了索引。
+          #
+          # 这道闸真正要防的是「拿一条古老分支当基准，用旧扫描器/旧索引给自己定罪」，
+          # 而那个东西已经被上面的钉定 + 下面的复核挡住了：scripts/、json/ 一律取自
+          # BASE_SHA，audit/ 则取自受保护的 audit-bundle 分支。所以这里改成：把当前 base 合进工作树（不提交），
+          # 只有真的**合不动**才拒绝 —— 那才是必须让投稿者处理的情况。
+          #
+          # 2026-10-17 一条对自己人说的话：这一格原来写的是 `... >/dev/null 2>&1`，把 git 的原话
+          # 整个吞掉，只剩一句 `PR 分支与当前 origin/main 冲突`。run 39009735993 就死在那句上，
+          # 而我事后把两种形状都在本地复现过（head 落后 base 一个提交、以及 PR 的 merge ref 本身）——
+          # **两种都合得干净**。所以那条 ::error:: 是一句没有依据的诊断：它把「merge 没成功」
+          # 一律念成「内容冲突」，可原因还有十种。闸的行为一个字不动（合不动仍然拒、仍然 exit 1），
+          # 这一发改的只有**别替 git 改口**：把它到底说了什么一起打出来。
+          #
+          # 2026-10-17 同一天第二次咬：给一条**旧 PR 做整条重跑**取新读数时（run 39022231657 的
+          # attempt 2），这一格红在 `Committer identity unknown` + `fatal: empty ident name
+          # (for <runner@runnervm…>) not allowed`。本地复现（temp 仓库、global/system 配置指到空文件、
+          # head 与 base 各前进一个提交）量到的形状：
+          #   有身份 → rc=0，一句 "Automatic merge went well; stopped before committing as requested"
+          #   无身份 → rc=128，且连 MERGE_HEAD 都不写
+          # 也就是说 `--no-commit` 并不省掉 committer 身份 —— 只要这次 merge **需要新建一个合并提交**
+          # 就要。日常 PR 不踩，是因为 actions/checkout 取的是 refs/pull/N/merge（GitHub 已经合好了），
+          # 这句退化成 "Already up to date"；而重跑一条 base 已前进的旧 PR 才要真合 ——
+          # 「重跑旧 PR 拿新读数」正是这条线反复在做的事（今天就三次：#54 接线、#57 观测、#60 换来源）。
+          # 修法只给身份，不动闸的语义：`--no-commit` 不写任何提交，所以这是个**占位身份**，
+          # 不构成署名 —— 结论、PR 评论、标签仍然全挂在真实的 workflow run 上。
+          if ! MERGE_OUT="$(git -c user.name=modules-audit-pin -c user.email=modules-audit-pin@invalid.invalid merge --no-commit --no-ff "$BASE_SHA" 2>&1)"; then
+            {
+              echo "::error::把当前 origin/$BASE_REF 合进本 PR 没有成功，审核因此没有一个可信的基准。"
+              echo "::error::（不替 git 改口 —— 以前这里只留一句「冲突」，而那句可能不是原因。）"
+              printf '%s\n' "$MERGE_OUT" | sed 's/^/::error::/'
+            } >&2
+            git merge --abort 2>/dev/null || true
+            exit 1
+          fi
+
+          # audit/ 不在公开仓 base 里（由 modules-backend 同步到 audit-bundle 分支），
+          # 不能走下面的钉定循环。先彻底删掉（包括 PR 自带的任何 audit/），
+          # 随后由「从 audit-bundle 分支取私有审核引擎」一步重新解出并校验清单。
+          rm -rf audit
+          for d in scripts json; do
+            if git ls-tree -r --name-only "$BASE_SHA" -- "$d" | grep -q .; then
+              rm -rf "$d"
+              git checkout "$BASE_SHA" -- "$d"
+            else
+              echo "::warning::base 版本里没有 $d/ 这棵树，跳过钉定。"
+            fi
+          done
+
+          # 复核：scripts/json 此刻必须与 base 完全一致（有出入就是钉定没生效）。
+          # audit/ 不在 base，也不参与这条 diff；它由下一步从私有仓拉取后再执行。
+          if ! git diff --quiet "$BASE_SHA" -- scripts json; then
+            echo "::error::钉定后 scripts/json 仍与 base 不一致，审核结论不可信。"
+            git diff --stat "$BASE_SHA" -- scripts json || true
+            exit 1
+          fi
+
+          # 首次迁移引导（audit-bundle 直推链路，计划 §14.1 C1）：base 还没有清单校验器时，
+          # 从本 PR HEAD 取这两个**只读校验**脚本，否则下一步解包后没有脚本可跑。
+          # 这个例外只在 base 缺文件的迁移窗口触发；一旦进了 main，后续每个 PR 都只认 base 版本
+          # （上面的钉定循环已把 scripts/ 整体恢复成 BASE_SHA，这里不会覆盖已有文件）。
+          for f in scripts/verify-audit-manifest.mjs scripts/lib/audit-manifest.mjs; do
+            if ! git cat-file -e "$BASE_SHA:$f" 2>/dev/null; then
+              if git cat-file -e "HEAD:$f" 2>/dev/null; then
+                git checkout HEAD -- "$f"
+              else
+                echo "::error::base 与 PR 都没有 $f，无法校验 audit-bundle 清单。"
+                exit 1
+              fi
+            fi
+          done
+          echo "已钉回 base：$BASE_SHA（scripts/ json/ 与之一致；audit/ 已清空）"
+
+      # ---------------------------------------------------------------
+      # 0.5 从 audit-bundle 分支取私有审核引擎（计划 §14.1 C1，替代 Worker /audit-bundle）
+      #
+      # 公开仓不保存 audit/（scan.mjs / risk-rules.mjs / AI prompt 都在私有 modules-backend）。
+      # modules-backend 的 .github/workflows/sync-audit-bundle.yml 在 main 的 audit/ 变更后，
+      # 把快照推到本仓受保护的 audit-bundle 分支，并在分支根写 audit-bundle.manifest
+      # （每个文件的路径 + sha256 + git 模式）。
+      #
+      # 信任边界（§14.5 第 3 条）：
+      #   * 只认 origin/audit-bundle 这个固定分支引用，绝不使用 PR HEAD 自带的 audit/
+      #     （PR 里的 audit/ 已在 pin 步 rm -rf）；
+      #   * fetch 后用 ls-remote 比对远端 tip，防止本地 remote-tracking 引用被改写；
+      #   * git archive 只解出 audit/ 子树与清单，不碰工作树其它文件；
+      #   * verify-audit-manifest.mjs 逐文件核对「文件集合 + sha256 + 模式」，
+      #     缺文件 / 多文件 / 摘要不符一律 fail closed，后面的扫描不会执行。
+      # 读取用 checkout 自带的 GITHUB_TOKEN（contents: read），不需要额外 secret。
+      # ---------------------------------------------------------------
+      - name: 从 audit-bundle 分支取私有审核引擎
+        id: auditbundle
+        shell: bash
+        env:
+          AUDIT_BUNDLE_BRANCH: audit-bundle
+        run: |
+          set -euo pipefail
+
+          # 1) 只 fetch 固定分支的固定 refspec，明确落到 remote-tracking 引用。
+          git fetch --no-tags --depth=1 origin \
+            "+refs/heads/${AUDIT_BUNDLE_BRANCH}:refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}"
+
+          # 2) 引用必须存在：分支还没建 = 上线顺序错了（应先在 modules-backend 手动跑一次
+          #    sync-audit-bundle.yml）。明确失败，不回退 PR HEAD，也不回退旧 Worker 端点。
+          if ! git rev-parse --verify --quiet \
+              "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}^{commit}" >/dev/null; then
+            echo "::error::远端不存在 ${AUDIT_BUNDLE_BRANCH} 分支，无法取得审核引擎。"
+            echo "::error::请先在 modules-backend 手动触发 sync-audit-bundle.yml（workflow_dispatch）生成快照。"
+            exit 1
+          fi
+          BUNDLE_SHA="$(git rev-parse "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}")"
+
+          # 3) 与远端当前 tip 复核一致：fetch 到的引用必须就是服务器上的分支头。
+          REMOTE_SHA="$(git ls-remote --heads origin "${AUDIT_BUNDLE_BRANCH}" | awk '{print $1}')"
+          if [ -z "${REMOTE_SHA:-}" ] || [ "$REMOTE_SHA" != "$BUNDLE_SHA" ]; then
+            echo "::error::audit-bundle 引用与远端 tip 不一致（local=${BUNDLE_SHA:0:12} remote=${REMOTE_SHA:-空}），拒绝取审核代码。"
+            exit 1
+          fi
+          echo "audit-bundle tip: ${BUNDLE_SHA}"
+
+          # 4) 只从该提交归档 audit/ 子树与清单；先清掉工作树残留，避免旧文件混进校验。
+          rm -rf audit audit-bundle.manifest
+          git archive --format=tar \
+            "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}" audit audit-bundle.manifest \
+            | tar -x -C "$GITHUB_WORKSPACE"
+
+          # 5) 清单校验：文件集合、sha256、模式全部一致，否则直接失败（fail closed）。
+          node scripts/verify-audit-manifest.mjs audit-bundle.manifest "$GITHUB_WORKSPACE"
+
+          test -f audit/scan.mjs
+          test -f audit/risk-rules.mjs
+          node --check audit/scan.mjs
+          node --check audit/ai-review.mjs
+
+      # ---------------------------------------------------------------
+      # 1. 定位投稿：从 PR 新增/修改的 pending/**/*.json 入手
+      #
+      #    断点 ① 的修复点。Worker 的 PR 只有 pending/<id>/<versionCode>.json，
+      #    zip 在 release asset 上，因此：
+      #      a. git diff 找新增/修改的 pending JSON（不再找 *.zip）
+      #      b. fetch-pending-zip.mjs 读 JSON 里的 zipUrl（或 releaseTag+assetName）
+      #         把 zip 下载到 audit-out/zips/
+      #      c. 后面 scan.mjs 扫下载下来的 zip
+      # ---------------------------------------------------------------
+      - name: 定位投稿元数据
+        id: locate
+        shell: bash
+        env:
+          MANUAL_ZIP: ${{ inputs.zip }}
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO: ${{ github.event.repository.name }}
+          FORCE_PREFIX: ${{ vars.MODULE_REPO_PREFIX || '' }}
+          FORCE_INDEX: ${{ vars.MODULE_INDEX_PATH || '' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "${{ github.base_ref }}" || true
+          BASE="origin/${{ github.base_ref }}"
+
+          mkdir -p audit-out pending-changed
+
+          # 索引仓库前缀：优先 vars 覆盖，否则按目录是否存在自动探测
+          PREFIX="$FORCE_PREFIX"
+          if [ -z "$PREFIX" ]; then
+            if [ -d contrib/repo/pending ]; then PREFIX="contrib/repo"; fi
+          fi
+          if [ -n "$PREFIX" ]; then
+            PENDING_DIR="$PREFIX/pending"
+            INDEX_FILE="$PREFIX/json/modules.json"
+            SCRIPTS_DIR="$PREFIX/scripts"
+          else
+            PENDING_DIR="pending"
+            INDEX_FILE="json/modules.json"
+            SCRIPTS_DIR="scripts"
+          fi
+          # 扫描器路径同样由 PREFIX 推导，绝不能写死 contrib/audit/scan.mjs：
+          #   PREFIX=contrib/repo（monorepo 形态） -> contrib/audit/scan.mjs
+          #   PREFIX 为空（索引仓库在根）          -> audit/scan.mjs
+          # 两种候选取第一个真实存在的，兼容两种落地形态。
+          if [ -n "$PREFIX" ]; then
+            SCANNER_CANDIDATES=("contrib/audit/scan.mjs" "audit/scan.mjs")
+          else
+            SCANNER_CANDIDATES=("audit/scan.mjs" "contrib/audit/scan.mjs")
+          fi
+          SCANNER=""
+          for c in "${SCANNER_CANDIDATES[@]}"; do
+            if [ -f "$c" ]; then SCANNER="$c"; break; fi
+          done
+          if [ -z "$SCANNER" ]; then
+            SCANNER="${SCANNER_CANDIDATES[0]}"
+            echo "::warning::未找到 scan.mjs（已尝试：${SCANNER_CANDIDATES[*]}），扫描步骤会明确报错。"
+          fi
+          # AI 安全员的路径与扫描器同一条纪律：由 PREFIX 推导候选、取第一个真实存在的，
+          # 绝不在 AI 步里现编路径（monorepo 形态 contrib/audit/…，索引仓库在根时 audit/…）。
+          if [ -n "$PREFIX" ]; then
+            AI_REVIEW_CANDIDATES=("contrib/audit/ai-review.mjs" "audit/ai-review.mjs")
+          else
+            AI_REVIEW_CANDIDATES=("audit/ai-review.mjs" "contrib/audit/ai-review.mjs")
+          fi
+          AI_REVIEW=""
+          for c in "${AI_REVIEW_CANDIDATES[@]}"; do
+            if [ -f "$c" ]; then AI_REVIEW="$c"; break; fi
+          done
+          if [ -z "$AI_REVIEW" ]; then
+            AI_REVIEW="${AI_REVIEW_CANDIDATES[0]}"
+            echo "::warning::未找到 ai-review.mjs（已尝试：${AI_REVIEW_CANDIDATES[*]}）；AI 步会在这一条上明确红，不会静默当成「未启用」。"
+          fi
+          echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+          echo "index_file=$INDEX_FILE" >> "$GITHUB_OUTPUT"
+          echo "scanner=$SCANNER" >> "$GITHUB_OUTPUT"
+          echo "ai_review=$AI_REVIEW" >> "$GITHUB_OUTPUT"
+          echo "索引仓库前缀：'${PREFIX:-<根>}'（pending=$PENDING_DIR, index=$INDEX_FILE, scanner=$SCANNER, ai_review=$AI_REVIEW）"
+
+          if [ -n "$MANUAL_ZIP" ]; then
+            # 手动触发：直接给 zip 路径，走老路径
+            printf '%s\n' "$MANUAL_ZIP" > zips.txt
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "pending_count=0" >> "$GITHUB_OUTPUT"
+            echo "手动指定 zip：$MANUAL_ZIP"
+          else
+            # a. 找本次 PR 新增/修改的 pending/**/*.json（递归，含 pending/<id>/<vc>.json）
+            #    注意：不再用 -- '*.zip'，PR 里没有 zip，只有元数据。
+            #    --no-renames 是必需的，不是风格问题：默认行为会把「改名 + 顺手改一个字段」
+            #    折叠成 R068，而 --diff-filter=AM 不打印 R —— 于是 pending/demo/1.json 改成
+            #    pending/evil/1.json 时这里一条都不输出，found=false，后面的复核整个不跑。
+            #    打上 --no-renames 后同一笔改动是「删旧 + 增新」，新路径照常输出。
+            #    这条过滤本身仍不是可信边界（大写扩展名 .JSON 连 pathspec 都过不了）：
+            #    下面 proof 步会用 git ls-tree 自己再算一遍范围，漏了就把这次跑成红的。
+            PENDING=$(git diff --name-only --no-renames --diff-filter=AM "$BASE" HEAD -- "${PENDING_DIR}/**/*.json" || true)
+            if [ -z "$PENDING" ]; then
+              echo "found=false" >> "$GITHUB_OUTPUT"
+              echo "pending_count=0" >> "$GITHUB_OUTPUT"
+              echo "本次 PR 没有新增/修改的 pending 投稿元数据，跳过审核。"
+              exit 0
+            fi
+
+            # 把变更的 pending 文件原样拷到 pending-changed/pending/ 下（剥离前缀），
+            # 这样后续步骤拿到的始终是一个标准的 pending 目录树。
+            COUNT=0
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              [ -f "$f" ] || continue
+              REL="${f#"$PENDING_DIR"/}"
+              mkdir -p "pending-changed/pending/$(dirname "$REL")"
+              cp "$f" "pending-changed/pending/$REL"
+              COUNT=$((COUNT+1))
+            done <<< "$PENDING"
+
+            echo "本次 PR 涉及 $COUNT 个 pending 元数据："
+            printf '%s\n' "$PENDING"
+            if [ "$COUNT" -eq 0 ]; then
+              echo "found=false" >> "$GITHUB_OUTPUT"
+              echo "pending_count=0" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # b. 读元数据里的下载地址 -> 下载 zip 到 audit-out/zips/
+            node "$SCRIPTS_DIR/fetch-pending-zip.mjs" \
+              pending-changed/pending \
+              --out-dir audit-out/zips \
+              --owner "$GITHUB_OWNER" --repo "$GITHUB_REPO"
+
+            echo "pending_count=$COUNT" >> "$GITHUB_OUTPUT"
+
+            # c. 用下载产物拼出待扫 zip 列表
+            ls -1 audit-out/zips/*.zip > zips.txt 2>/dev/null || true
+
+            # 只要有 pending 却没拿到它对应的包，这次审核就没有结论。必须失败，
+            # 不能 ::warning:: 之后 exit 0 —— 「绿勾 + 一个字节都没扫」是这道闸最
+            # 危险的形态：它把「让下载失败」变成一种绕过方式。
+            # 取包失败在脚本里是按条目记 error、且只要还有一条成功就返回 0，
+            # 所以判据必须看 manifest，而不是数文件个数。
+            if [ -f audit-out/zips/manifest.json ]; then
+              node -e '
+                const fs=require("fs");
+                const recs=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+                const bad=(Array.isArray(recs)?recs:[]).filter(r=>r && (r.error || !r.zip));
+                if(!bad.length){ console.log("manifest：全部 "+recs.length+" 条都取到了待审包"); process.exit(0); }
+                for(const b of bad) console.log("::error::"+(b.id||"?")+" 未取得待审包："+(b.error||"manifest 里没有 zip 字段"));
+                process.exit(1);
+              ' audit-out/zips/manifest.json
+            fi
+            if [ ! -s zips.txt ]; then
+              echo "::error::已定位 $COUNT 个 pending 元数据，但一个 zip 都没拿到，审核无结论。"
+              exit 1
+            fi
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "待审核 zip："
+            cat zips.txt
+          fi
+
+      # ---------------------------------------------------------------
+      # 1a. pending 凭据与来源复核（设计文档 §14.2）
+      #
+      # 为什么单独立这一步：/submit 的归属闸只挡得住从表单进来的提交，而这个仓库还
+      # 公开吃着 hand-written 的 pending/** PR —— locate 的路径白名单认 pending 的
+      # 新增/修改，approve 只看扫描结论，此前没有任何一条检查看过 pending JSON 里的
+      # pledge/ownership/identity。栽赃一条假条目不碰酷安、不碰 /submit 也能达成。
+      #
+      # 三道检查各自买到什么（脚本头有全文，这里只留结论）：
+      #   (a) 推导复算：pledge.version 在已发布集合内、ownership.via ∈ {'bio', 'bio-set', 'session'}，
+      #       并按 via 分派 —— bio（v1，单枚）复算 sha256(entry.id + ':' + <digest>)[0:8]，
+      #       bio-set（v2，集合）复算 sha256('sukisu-proof-v2:' + canon(这一套))[0:12]，
+      #       **session 这一支没有可复算的前缀**：令牌在 Worker 的 KV 里，CI 既看不到也验不了，
+      #       只能核形状（proofPrefix 与 nonce 是空串、verifiedAt 是正整数）。所以 session 条目的
+      #       (a) 层强度**低于** bio / bio-set —— 认它等于认「服务端说它验过了」，而不是
+      #       「我们复算过」。这笔账在 scripts/verify-pending-proof.mjs 头注释与
+      #       OWNERSHIP_VIAS 上方各写了一遍，这里必须与那两处同口径。
+      #       离线、无密钥、无网络。挡的是「形状都不对」的伪造；**挡不住**会自己
+      #       算哈希的人拼一条自洽的 —— 那条路靠 (b) 封。它复算的是条目里**客户端自己上报**
+      #       的 sha256，这个值等于 Worker ⑤-f 绑进口令的那份摘要，只因为 ⑤-c 禁止
+      #       claimedSha ≠ computedSha（worker/src/index.ts:2136-2154）；那边放宽，这里就在
+      #       验一条 Worker 从没验过的串。
+      #   (b) 来源核对：带新增/修改 pending 的 PR 必须由 Worker 的 GitHub App 开出。
+      #       actor 值取自事件载荷；允许列表是 repo variable，默认值为 2026-10-12
+      #       从线上真 PR 载荷核实的那一个（gh api repos/SukiSU-Community/modules-repo
+      #       /pulls/30 --jq .user.login → sukisu-module-submissions[bot]，见 task-13 回报）。
+      #   (c) 范围自算：本步**不**把「查哪些文件」交给 locate 的那条 git diff。它自己用
+      #       rename-agnostic 的 `git ls-tree -r --name-only` 比 base/head 两棵 pending 树，
+      #       算出新增或正文变过的路径（同一手法见 scripts/verify-index-pr.mjs:300-322），
+      #       再要求每一条都能在 pending-changed/pending 里找到 —— 少一条就 ::error:: 退出 1。
+      #       为什么必须有这一条：`git diff --diff-filter=AM` 怎么分类是**攻击者能选的**
+      #       （改名带编辑折叠成 R068 → 一条都不打印；`.JSON` 大写扩展名过不了 case-sensitive
+      #       的 pathspec，却被 build-index 的 isPendingJson 照收）。这两种形状过去让
+      #       found=false，于是本步压根不跑，approve 按「无待审内容」退出 0，人看到绿勾就合，
+      #       publish-from-main.mjs:140-146 再把那个 success 当机器批准盖章进公开索引。
+      #
+      # 因此这一步的 if 不再挂 locate 的 found（每个 PR 都跑），改由脚本自己判断有没有
+      # 可检对象：独立推导为空 → 退出 0（docs/索引重建这类没碰 pending 的 PR 照常走）；
+      # 非空却在看不到那些文件的地方 → 红。附带一条：目录里一个元数据都没有也算失败，
+      # 「0 个 pending 文件」不是通过 —— 它只可能是选择集坏了。
+      #
+      # 买不到的两条，说破（旧注释把它写成「只剩内部人」，那是过度声称）：
+      #   * 有 main 写权限的内部人 —— 挡它的不再是人签：人工双签那一支已于 2026-10-21 删除
+      #     （owner 拍「本站只有机器审核」，而它的正向支在生产上从来数不到两名）。
+      #     现在挡内部人的是 ledger 那一道机器章 + ruleset 的 required check。
+      #   * 【2026-10-17 已关，关在本步之外】曾经有一条谁都能走的路：一个 PR 同时改
+      #     json/dispositions.json 与一份「对得上推导」的 json/modules.json，被下面的 kind 步判成
+      #     index_pr=true ⇒ verify-index-pr.mjs 的台账驱动分支（:172-179）只看重算结果一致，
+      #     对台账 diff 既不看凭据也不看署名（by 是自由文本），merge-index 于是自动合。
+      #     本地复现打出四格（加 revoke、加 deny、删 revoke，后两格的索引只是缩进与键序变了）。
+      #     现在这条路有两道闸：① kind 步按路径名单独认一次台账改动，台账进过 diff 就不算「索引重建」；
+      #     ② derive 步在同一次调用里核**机器章**（每条新增/改动的处置的 by 要写成
+      #     ci:audit@<本 PR 上某一枚 commit>，那一枚 commit 上这条处置的实体已在等着盖章，
+      #     且本次运行对它给出「复核成立」的结论），approve 对动了台账的 PR 要求这一格成立才给绿，
+      #     merge-index 只在章对上时才走 ledger 那一支自动合。两道都不在本步，也不由本步负责。
+      #     钉子：test/publish-from-main.test.mjs 那批「逐字执行 kind」的用例（含一条变异哨兵证明牙在
+      #     `[ -z "$CHANGED_LEDGER" ]` 那一句）、test/verify-index-pr.test.mjs 那批机器章用例
+      #     （含一对正反形状：一致 + 章与复核都在 = 绿，一致 + 没章或没复核 = 红）。
+      #     本步仍然不覆盖它：本步管的是 pending 的形状与来源，台账这条路今天不经本步、也不经机器路由。
+      #
+      # 只吃 pending-changed/pending：那是上面 locate 用 `git diff --no-renames --diff-filter=AM`
+      # 从 base..head 拷出来的「本 PR 新增/修改」集合，main 上的历史 pending（本轮之前
+      # 投稿的、没有这三个字段的）天然不在范围内。接线由 test/verify-pending-proof.test.mjs
+      # 钉住（指回整棵 pending/ 会让那条测试红）。
+      # 失败 = ::error:: + 非零退出 → audit 作业红 → approve 的「上游没过检」步拒绝批准。
+      # 不许 continue-on-error。
+      # ---------------------------------------------------------------
+      - name: pending 凭据与来源复核（§14.2）
+        id: proof
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          ACTOR: ${{ github.event.pull_request.user.login }}
+          REQUIRE_ACTORS: ${{ vars.SUBMISSION_PR_ACTORS || 'sukisu-module-submissions[bot]' }}
+          PREFIX: ${{ steps.locate.outputs.prefix }}
+          BASE_SHA: ${{ steps.pin.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          P="${PREFIX:+$PREFIX/}"
+          node "${P}scripts/verify-pending-proof.mjs" pending-changed/pending \
+            --require-actor "$REQUIRE_ACTORS" --actor "$ACTOR" \
+            --scope-base "$BASE_SHA" --scope-head HEAD --scope-dir "${P}pending"
+
+      # ---------------------------------------------------------------
+      # 1b. 判定这个 PR 是哪一类：投稿 / 索引重建 / 都不是
+      #
+      # 为什么要单独立一步而不是塞进 approve：两类 PR 的判据完全不同，混在一个
+      # shell 里迟早写成「看起来都过了」。索引 PR 必须由内容判定，不能由
+      # 「它没有投稿内容」判定 —— 后者等于给手改索引开门。
+      # ---------------------------------------------------------------
+      - name: 判定 PR 类型
+        id: kind
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          FOUND: ${{ steps.locate.outputs.found }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=200 origin "$BASE_REF" >/dev/null 2>&1 || true
+          BASE_SHA="$(git rev-parse "origin/$BASE_REF")"
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          # ACMR：新增/复制/修改/重命名才算改了索引；删除索引不是重建
+          #
+          # 只看 json/modules.json，不看整个 json/ —— 这一条是「机器人只合索引内容真的变了、
+          # 且变得能对得上推导」的 PR。把台账单独也算成索引改动会开一个洞：
+          # 删掉一条处置记录（把某人从黑名单里放出来）既不消费 pending，也不改变当前索引，
+          # 于是 expected == actual，模式 B 判「推导一致」→ merge-index 自动合。
+          # 削弱处置的决定不该由推导说了算：留在这儿落到台账那一道闸，机器章不认「删掉一条记录」
+          # （撤销处置要走 restore，spec §9 还没实现）。
+          CHANGED_JSON=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- 'json/modules.json' || true)
+          #
+          # 上面那句「不看整个 json/」防住的是**只改台账**那一格，2026-10-17 本地复现打出了另外四格
+          # （台账加一条 revoke、加一条 deny、删一条 revoke，都配一份索引）—— 洞不在「只看 modules.json」
+          # 这句选错了文件，而在**两把尺子不是同一把**：这一步按字节判「索引改没改」，
+          # derive 按 normalizeIndex（丢 lastUpdate、模块与版本重排）判「推不推导得出」。
+          # 于是「改台账 + 索引只做缩进与键序的 churn」这一格：这一步说是索引重建，derive 说推导一致
+          # ⇒ merge-index 自动合。载荷是任何账号都能下任意下架、或封掉一个 UID 的未来所有投稿，
+          # 而伪造的 by 会被 Worker 当成「下处置的人」念给投稿者（台账命中不改退出码，署名是自由文本）。
+          # ⇒ 台账进过 diff 就不算索引重建，无论索引改没改、改成什么形状（那步 churn 就是为了让这一步看见）。
+          # 这里**故意不加 --diff-filter**：把整个 json/dispositions.json 删掉是一次 D，
+          # 那正是一整本处置的消失，必须和「改一条」同样拦。
+          # 但这条路不是「停在人工」：它换了一道判据 —— derive 核每一条处置的**机器章**
+          # （by = ci:audit@<本 PR 上某一枚 commit>，那一枚 commit 上实体已在等着盖章，
+          # 且本次运行的复核结论判它成立；判据在 verify-index-pr.mjs 的 judgeLedgerSeal）。
+          # 章齐 ⇒ ledger_sealed=true ⇒ merge-index 走 ledger 那一支照旧自动合，
+          # 连带把它后面那步 CDN purge 一起跑掉（下架的生效速度由 TTL 决定，不由 main 决定）；
+          # 章不齐 ⇒ approve 红。顺序要紧：approve 那句「没有投稿内容 ⇒ 无批准事项」会给一枚绿勾，
+          # #53 那条 canary 在线上读到的正是它，所以台账这一支必须排在那句前面。
+          CHANGED_LEDGER=$(git diff --name-only "$BASE_SHA" HEAD -- 'json/dispositions.json' || true)
+          # 台账这条路单独导出一个 ledger_pr：它不是「索引重建」，但也不是「没有内容要判」——
+          # 它是一次下架决定，要有机器章钉在上面（derive 那一步去核这一格），章齐了才许自动合。
+          echo "ledger_pr=$([ -n "$CHANGED_LEDGER" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [ -n "$CHANGED_JSON" ] && [ -z "$CHANGED_LEDGER" ] && [ "${FOUND:-}" != "true" ]; then
+            echo "index_pr=true" >> "$GITHUB_OUTPUT"
+            echo "这是索引重建 PR（改了 json/modules.json，未动处置台账，且不含新投稿）：$CHANGED_JSON"
+          else
+            echo "index_pr=false" >> "$GITHUB_OUTPUT"
+            if [ -n "$CHANGED_LEDGER" ]; then
+              echo "::warning::这个 PR 动了处置台账（$CHANGED_LEDGER）—— 台账上的每一条都是一次下架决定，不认领索引重建；改由 report/derive 两步分别核「逐字复核成立」与「机器章四条齐全」，任一不齐 approve 直接红（见 GOVERNANCE.md）。"
+            elif [ -n "$CHANGED_JSON" ]; then
+              echo "::warning::这个 PR 同时带投稿和索引改动 —— 索引改动不会被推导判定放行，投稿按扫描结论走。"
+            fi
+            echo "不是索引重建 PR（found=${FOUND:-<空>}，索引改动=${CHANGED_JSON:-无}，台账改动=${CHANGED_LEDGER:-无}）"
+          fi
+
+      - name: 逐字复核举报证据（台账 PR）
+        id: report
+        # 机器章四条判据里的第 ④ 条由这一步产：结构四条谁都能凑齐（形状对、指向本 PR 的提交、
+        # 实体当时就在、字节没改），它们证的是「这条记录没被偷改」，证不了「引用的那段东西真在包里」。
+        # 而 owner 拍板 #3 的门槛正是后者：**实名 + 包内逐字定位到才下架**。
+        # 取包用的是 base 那份索引里的 zipUrl，不是证据记录里写的那一条 —— 否则有 write 的人
+        # 可以自己在 releases 传一枚 `<自算 sha>.zip` 再引用它，逐字节复核会全绿。
+        if: steps.kind.outputs.ledger_pr == 'true'
+        shell: bash
+        env:
+          BASE_SHA: ${{ steps.kind.outputs.base_sha }}
+          FORCE_PREFIX: ${{ vars.MODULE_REPO_PREFIX || '' }}
+        run: |
+          set -euo pipefail
+          PREFIX="$FORCE_PREFIX"
+          if [ -z "$PREFIX" ] && [ -d contrib/repo/pending ]; then PREFIX="contrib/repo"; fi
+          INDEX_FILE="${PREFIX:+$PREFIX/}json/modules.json"
+          DISPOSITIONS_FILE="${PREFIX:+$PREFIX/}json/dispositions.json"
+          SCRIPTS_DIR="${PREFIX:+$PREFIX/}scripts"
+          REVIEWS_FILE="ledger-reviews.json"
+          rm -f "$REVIEWS_FILE"
+          set +e
+          node "$SCRIPTS_DIR/verify-report-evidence.mjs" --base "$BASE_SHA" --head HEAD \
+            --index-file "$INDEX_FILE" --dispositions-file "$DISPOSITIONS_FILE" \
+            --out "$REVIEWS_FILE"
+          RC=$?
+          set -e
+          # 这一步自己**不判红**：不成立的事由 derive（读这份结论）→ approve（据此拒绝合并）那条链去红。
+          # 在这里红一次会把同一条 run 的其余检查一起打断，反而看不到「到底哪一格不成立」。
+          if [ -s "$REVIEWS_FILE" ]; then
+            echo "reviews_b64=$(base64 -w0 < "$REVIEWS_FILE")" >> "$GITHUB_OUTPUT"
+          fi
+          echo "[report-review] 退出码 ${RC}；结论文件 $([ -s "$REVIEWS_FILE" ] && echo 已写 || echo 没有)"
+
+      - name: 验索引由 base 推导 + 核处置机器章（索引 PR 与台账 PR）
+        id: derive
+        # 台账 PR 也走这一步：同一次调用既重算索引（内容那一半），也核处置的机器章（凭据那一半）。
+        # 分两步写会多一次 git 遍历，更糟的是两份「这个 PR 动了什么」的判断可能漂开。
+        if: steps.kind.outputs.index_pr == 'true' || steps.kind.outputs.ledger_pr == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ steps.kind.outputs.base_sha }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          FORCE_PREFIX: ${{ vars.MODULE_REPO_PREFIX || '' }}
+        run: |
+          set -euo pipefail
+          PREFIX="$FORCE_PREFIX"
+          if [ -z "$PREFIX" ] && [ -d contrib/repo/pending ]; then PREFIX="contrib/repo"; fi
+          PENDING_DIR="${PREFIX:+$PREFIX/}pending"
+          INDEX_FILE="${PREFIX:+$PREFIX/}json/modules.json"
+          DISPOSITIONS_FILE="${PREFIX:+$PREFIX/}json/dispositions.json"
+          SCRIPTS_DIR="${PREFIX:+$PREFIX/}scripts"
+          # 复核结论文件：章的**实质内容**就在这份文件里 —— 它写的是「上一步 report 对这一枚 commit
+          # 上的处置做过逐字定位，结论成立」。生产者是同一个 job 里紧挨着的前一步；它没跑、
+          # 或者一条结论都没产 ⇒ 这份文件不在，verify-index-pr 按「一条都没复核」处理 ⇒ 动了台账的
+          # PR 必然红。这一格是设计内的默认拒绝：宁可台账这条路暂时走不通，
+          # 也不要在没有复核的情况下给它一枚绿勾。
+          REVIEWS_FILE="ledger-reviews.json"
+          set +e
+          node "$SCRIPTS_DIR/verify-index-pr.mjs" --base "$BASE_SHA" --head HEAD \
+            --owner "$OWNER" --repo "$REPO" --pending-dir "$PENDING_DIR" \
+            --index-file "$INDEX_FILE" --dispositions-file "$DISPOSITIONS_FILE" \
+            --reviews "$REVIEWS_FILE" \
+            --report verify-index-pr.report.json
+          RC=$?
+          set -e
+          if [ "$RC" = "0" ]; then
+            echo "derived=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "derived=false" >> "$GITHUB_OUTPUT"
+            echo "::error::索引 PR 未通过推导校验，见上面输出。"
+          fi
+          # sealed 单独导一个 output，且**读的是 report 里那个字段**，不是这一步的退出码：
+          # 退出码 0 只说明「索引算得对」，机器章那一半没结论时（report.seal 为 null，即这条 PR
+          # 没动台账）要写成 false —— 让 approve 那边永远读到一个显式的 false，
+          # 而不是一个「没跑成所以大概是 true」的空白。
+          node -e '
+            const fs = require("fs");
+            let sealed = false;
+            let why = "读不到 verify-index-pr.report.json";
+            try {
+              const r = JSON.parse(fs.readFileSync("verify-index-pr.report.json", "utf8"));
+              if (r.seal && r.seal.ok) { sealed = true; }
+              else if (r.seal) { why = r.seal.reason; }
+              else if (r.ledger && r.ledger.changed) { why = "report 里没有 seal 这一格（脚本版本不对？）"; }
+              else { why = "这条 PR 没动台账，机器章不适用"; }
+            } catch (e) { why = "解析 report 失败 - " + e.message; }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "sealed=" + sealed + "\n");
+            if (!sealed) console.log("[derive] sealed=false：" + why);
+          '
+
+      - name: 台账 PR 的提交人准入（与投稿 PR 同等）
+        id: ledgeractor
+        # 台账 PR 不走 pending 那道 actor 门（它不碰 pending/，grep --require-actor 全仓只有投稿那一处），
+        # 所以在这里单独补一道。要挡的是两类人：
+        #   ① fork 来的外部账号 —— user.login 是外人的名字，不可能命中白名单；
+        #   ② 任何一个有写权限的内部人 —— 台账上的每一条都是一次下架决定，不该由「随便哪个协作者」
+        #      提一条 PR 就把别人的模块抹掉。人工下架请走维护者账号（仓库 owner 或 vars.LEDGER_PR_ACTORS）。
+        # 这一格红 ⇒ audit 红 ⇒ approve 第一步「上游没过检」也红 ⇒ merge-index 不合（fail closed）；
+        # approve 的台账支另外还读 ok 这个 output，两道都齐才给绿。
+        if: github.event_name == 'pull_request' && steps.kind.outputs.ledger_pr == 'true'
+        shell: bash
+        env:
+          ALLOW: ${{ vars.SUBMISSION_PR_ACTORS || 'sukisu-module-submissions[bot]' }}
+          ALLOW_MAINTAINERS: ${{ vars.LEDGER_PR_ACTORS || '' }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          # 先写成 false 再校验：任何一条 exit 1 之前它都已经落盘，读的人永远读到显式结论，
+          # 而不是一个「没跑成所以大概是 true」的空白。
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+          if [ -z "${ACTOR:-}" ]; then
+            echo "::error::读不到这条 PR 的提交人（github.event.pull_request.user.login 为空）—— 台账 PR 的准入判定 fail closed。" >&2
+            exit 1
+          fi
+          ACTOR_LOW="$(printf '%s' "$ACTOR" | tr '[:upper:]' '[:lower:]')"
+          OWNER_LOW="$(printf '%s' "${REPO_OWNER:-}" | tr '[:upper:]' '[:lower:]')"
+          # 白名单 = vars.SUBMISSION_PR_ACTORS（默认 App 登录名）∪ vars.LEDGER_PR_ACTORS（维护者，可空）
+          # ∪ 仓库 owner。GitHub 的 login 大小写不敏感，统一转小写比，免得换个大小写就漏过去。
+          HIT=""
+          while IFS= read -r entry; do
+            entry="$(printf '%s' "$entry" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+            [ -n "$entry" ] || continue
+            if [ "$entry" = "$ACTOR_LOW" ]; then HIT="$entry"; break; fi
+          done <<< "$(printf '%s,%s' "${ALLOW:-}" "${ALLOW_MAINTAINERS:-}" | tr ',' '\n')"
+          if [ -z "$HIT" ] && [ -n "$OWNER_LOW" ] && [ "$OWNER_LOW" = "$ACTOR_LOW" ]; then
+            HIT="仓库 owner（${REPO_OWNER}）"
+          fi
+          if [ -z "$HIT" ]; then
+            {
+              echo "::error::台账 PR 只许由白名单账号提；人工下架请走维护者账号。"
+              echo "::error::这条 PR 的提交人：${ACTOR}"
+              echo "::error::投稿白名单（vars.SUBMISSION_PR_ACTORS，默认 sukisu-module-submissions[bot]）：${ALLOW:-<空>}"
+              if [ -n "${ALLOW_MAINTAINERS:-}" ]; then
+                echo "::error::维护者白名单（vars.LEDGER_PR_ACTORS）：${ALLOW_MAINTAINERS}"
+              fi
+              echo "::error::仓库 owner（${REPO_OWNER:-<空>}）始终可以提台账 PR。"
+            } >&2
+            exit 1
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          echo "[ledger-actor] 台账 PR 提交人 ${ACTOR} 命中白名单（${HIT}）。"
+
+      # ---------------------------------------------------------------
+      # 2. 跑静态扫描（纯 Node，无 npm 依赖）
+      # ---------------------------------------------------------------
+      - name: 运行 scan.mjs
+        id: scan
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        env:
+          # 全部经 env 传入，不做 ${{ }} 文本拼接，避免 PR 内容注入 shell/node
+          FORCE_INDEX: ${{ vars.MODULE_INDEX_PATH || '' }}
+          LOCATE_INDEX: ${{ steps.locate.outputs.index_file }}
+          LOCATE_SCANNER: ${{ steps.locate.outputs.scanner }}
+          LOCATE_PREFIX: ${{ steps.locate.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          mkdir -p audit-out
+          # 索引用于判定“首次收录 / 版本更新”
+          INDEX="${FORCE_INDEX:-$LOCATE_INDEX}"
+          # 契约 §2.1（Q18）：索引不存在**必须整步红**，不许退化成 changeType=unknown 再让 decide()
+          # 把它判成「分不清首投还是更新 ⇒ 拒」。那两件事的责任人不同：
+          #   - 索引丢了 = 我们的仓库配置坏了（MODULE_INDEX_PATH 指错、locate 没找到）
+          #   - unknown  = 分不清首投还是更新（旧写法把这一格也念成投稿者的问题）
+          # 拿自家故障去关投稿人的 PR，正是本仓库那条「把我们的故障说成投稿者的风险」的假陈述。
+          if [ ! -f "$INDEX" ]; then
+            echo "::error::索引文件不存在：无法判定首投/更新，本步红"
+            echo "::error::（期望路径：FORCE_INDEX='${FORCE_INDEX:-<空>}' / LOCATE_INDEX='${LOCATE_INDEX:-<空>}'）"
+            echo "::error::这是仓库配置的问题，不是这次投稿的结论 —— 修好 vars.MODULE_INDEX_PATH 或 locate 步后重跑。"
+            exit 1
+          fi
+          echo "用于判定首次收录/版本更新的索引：$INDEX"
+
+          # 扫描器路径由 locate 步骤按 PREFIX 推导后传过来（不再写死 contrib/audit/scan.mjs）。
+          # 索引仓库形态 PREFIX 为空 -> audit/scan.mjs；monorepo 形态 -> contrib/audit/scan.mjs。
+          SCANNER="${LOCATE_SCANNER}"
+          if [ -z "$SCANNER" ]; then
+            if [ -n "$LOCATE_PREFIX" ]; then
+              SCANNER="contrib/audit/scan.mjs"
+            else
+              SCANNER="audit/scan.mjs"
+            fi
+            [ -f "$SCANNER" ] || SCANNER="contrib/audit/scan.mjs"
+          fi
+          if [ ! -f "$SCANNER" ]; then
+            echo "::error::找不到扫描器 $SCANNER（PREFIX='${LOCATE_PREFIX:-<根>}'），无法完成安全审核。"
+            exit 1
+          fi
+          echo "扫描器：$SCANNER（PREFIX='${LOCATE_PREFIX:-<根>}'）"
+
+          # 声明的 id / version 必须**逐包**配对（2026-10-23 修）：多包 PR 里每一枚包各有
+          # 自己的一份 pending 元数据，此前这里是 `find pending-changed … | head -n1` ——
+          # 整条 PR 只取第一份，再拿它当 zips.txt 里**所有**包的「表单声明」。单包正确，
+          # 多包必错：第二枚起会被静态报告判成 META_ID_MISMATCH（PR #73 实测：probe-b 的包内
+          # id 是 probe-b、被拿去比的却是第一份的 probe-a），等级被抬成 medium，标注全错。
+          #
+          # 配对来源是 locate 那一步已经落下的 audit-out/zips/manifest.json ——
+          # fetch-pending-zip.mjs 逐条写的，每条记录自带该 pending 的 id / version / versionCode
+          # 与它下载到手的 zip 路径，天然一对一。按 zip 的 basename 建表（不比全路径：
+          # 路径口径在别的脚本里被归一化过一次，basename 是两份产物唯一共享的那一格）。
+          #
+          # 手动触发（workflow_dispatch 直接给 zip）没有 pending、也没有 manifest，那一支保持
+          # 「不带声明」的老行为 —— 它不是投稿路径，不参与首次收录/版本更新的自动放行。
+          #
+          # 供应链红线照旧 fail closed：manifest 在、但这个包在表里配不上声明（或 id 读空），
+          # 就报错终止。绝不退化成「没有声明也照样扫」—— 那等于把「让声明消失」变成一种绕过。
+          # （历史踩坑留档：早先这里用 `node -e 'require(process.argv[1])'`，不带 "./" 前缀时
+          #  require() 把相对路径当裸模块名去 node_modules 里找，MODULE_NOT_FOUND 被
+          #  `2>/dev/null || true` 吞掉后 DECL_ID 静默变空串；现在的读法走 fs.readFileSync。）
+          declare -A DECL_ID_OF=() DECL_VER_OF=()
+          DECL_COUNT=0
+          if [ -f audit-out/zips/manifest.json ]; then
+            # 逐行读「basename <TAB> id <TAB> version」，只按 tab 切两刀
+            # （${VAR%%$'\t'*} / ${VAR#*$'\t'}），**不用 read 的 IFS 分列** —— tab 属于 IFS 里的
+            # 「空白」一类，bash 会把连续 tab 折叠成一个、把空字段整段吞掉：某份 pending 的 id
+            # 为空（或 version 为空夹在中间）时三元组会错位，空 id 那条反而拿到一个凑出来的
+            # declared-id，fail closed 就失效了。参数展开是逐刀切、不做空白折叠，空字段原样保留。
+            while IFS= read -r MZLINE; do
+              [ -z "$MZLINE" ] && continue
+              MZIP=${MZLINE%%$'\t'*}
+              [ -z "$MZIP" ] && continue
+              MZREST=${MZLINE#*$'\t'}
+              MID=${MZREST%%$'\t'*}
+              MVER=${MZREST#*$'\t'}
+              DECL_ID_OF["$MZIP"]="$MID"
+              DECL_VER_OF["$MZIP"]="$MVER"
+              DECL_COUNT=$((DECL_COUNT+1))
+            done < <(node -e '
+              const fs=require("fs"),path=require("path");
+              const recs=JSON.parse(fs.readFileSync(process.argv[process.argv.length-1],"utf8"));
+              for(const r of (Array.isArray(recs)?recs:[])){
+                if(!r||!r.zip) continue;
+                process.stdout.write([path.basename(String(r.zip)),String(r.id||""),String(r.version||"")].join("\t")+"\n");
+              }
+            ' audit-out/zips/manifest.json)
+            echo "逐包声明表：$DECL_COUNT 条（来源 audit-out/zips/manifest.json）"
+          else
+            echo "没有 manifest.json（手动触发 / 非投稿来源）：本次不带表单声明扫描。"
+          fi
+
+          : > audit-out/summary.md
+          # 先把待扫清单打出来：这一步曾经出现过「zips.txt 非空、循环却一次都没跑、
+          # 步骤仍然 success」的形态（PR #4 run 38061078816），而下游 分流决策 只留下一句
+          # `ls: cannot access 'audit-out/*.audit.json'`。没有清单，那种失败无从判断。
+          echo "待扫清单 $(wc -l < zips.txt) 行："; cat zips.txt
+          WANT=$(wc -l < zips.txt)
+          GOT=0
+          while IFS= read -r ZIP; do
+            [ -z "$ZIP" ] && continue
+            [ -f "$ZIP" ] || { echo "::warning::$ZIP 不存在，跳过"; continue; }
+            ARGS=(--out-dir audit-out --index "$INDEX")
+            # 逐包配对：只有本包自己的 pending 才配得上本包（见上面那段注释）。
+            ZBASE=$(basename "$ZIP")
+            PKG_ID="${DECL_ID_OF[$ZBASE]:-}"
+            PKG_VER="${DECL_VER_OF[$ZBASE]:-}"
+            if [ -f audit-out/zips/manifest.json ] && [ -z "$PKG_ID" ]; then
+              echo "::error::$ZBASE 在 manifest.json 里配不上投稿声明（或那份 pending 的 id 为空）—— 拿不到声明就判不了首次收录/版本更新，终止审核（不做自动放行）。"
+              exit 1
+            fi
+            [ -n "$PKG_ID" ] && ARGS+=(--declared-id "$PKG_ID")
+            [ -n "$PKG_VER" ] && ARGS+=(--declared-version "$PKG_VER")
+            node "$SCANNER" "$ZIP" "${ARGS[@]}" --quiet | tee -a audit-out/summary.md
+            GOT=$((GOT+1))
+          done < zips.txt
+
+          # 覆盖度闸：清单里每一条都必须产出一份扫描结论。少一条就是「绿勾 + 没扫过的内容」，
+          # 那是这道闸最危险的形态 —— 它把「让扫描不产出」变成一种绕过方式。
+          # 宁可红着让人来看，也不能让 approve 在没扫过的包上盖章。
+          PRODUCED=$(find audit-out -maxdepth 1 -name '*.audit.json' | wc -l)
+          if [ "$PRODUCED" -lt "$WANT" ]; then
+            echo "::error::待扫清单 $WANT 条，实际只产出 $PRODUCED 份扫描结论（循环跑了 $GOT 次），审核未覆盖全部投稿内容，终止。"
+            exit 1
+          fi
+          echo "覆盖度检查通过：$PRODUCED 份扫描结论覆盖 $WANT 条待扫包"
+
+      # ---------------------------------------------------------------
+      # 3. AI 安全员（Task 6.1）—— 五态在这一格写出，红由「分流决策」开火
+      # ---------------------------------------------------------------
+      - name: AI 安全员复核
+        id: ai
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        env:
+          # 全部经 env 传入，绝不把 ${{ }} 拼进命令文本：PAT 与 agent 配置出现在命令里
+          # 就等于把它们写进 runner 的日志与进程列表。
+          LOCATE_AI_REVIEW: ${{ steps.locate.outputs.ai_review }}
+          LOCATE_PREFIX: ${{ steps.locate.outputs.prefix }}
+          QODER_PAT: ${{ secrets.QODER_PAT }}
+          QCA_AGENT_ID: ${{ vars.QCA_AGENT_ID }}
+          QCA_AGENT_VERSION: ${{ vars.QCA_AGENT_VERSION }}
+          QCA_ENVIRONMENT_ID: ${{ vars.QCA_ENVIRONMENT_ID }}
+          QCA_PROMPT_SHA: ${{ vars.QCA_PROMPT_SHA }}
+          # 下线开关（2026-11-12 加）：仓库变量 AI_REVIEW_ENABLED 不是 on 时，这一层不调用模型，
+          # 逐包写 disabled 走纯静态规则（额度不足时的下线手段：`gh variable set AI_REVIEW_ENABLED --body off`，
+          # 恢复 = 删掉该变量或设为 on，不用改代码）。默认 on 是为了不改动「有凭据就跑」的原语义。
+          # 用显式开关而不是删步骤 / 加 if:false：跳步就不会有「未运行」的状态文件，triage 会把沉默
+          # 渲染成 CI 故障红。开关 off 与凭据缺失在最终状态上同为 disabled（降级放行），只在文案上分开。
+          AI_REVIEW_ENABLED: ${{ vars.AI_REVIEW_ENABLED || 'on' }}
+        run: |
+          # 本步的规矩是「非 ok 不在这里开火」（工单 §0.2-2）：ai-review.mjs 对任何非 ok（failed /
+          # untrusted / over-budget 都算）一律 exit 1，而下面 分流决策 的 if 是 found=='true'、没有
+          # always()。本步先红会把 triage 整步跳过：五态文案永远出不来、判据 output 全空、PR 上一片
+          # 沉默，而「沉默 + 前一步红」比「判据红」更难查。
+          # ⚠️ 但这条规矩**不能靠省略 -e 来兑现**（2026-10-16 run 38904316355 实测）：GitHub 把
+          # `shell: bash` 展开成 `bash --noprofile --norc -e -o pipefail`，那个 `-e` 是 runner 给的，
+          # 这里写 `set -uo pipefail` 撤不掉它。旧写法（`node …` 接 `CODE=$?`）在线上等于
+          # 「第一个非 0 退出码当场把整步打断」——CODE 永远来不及收，收口与 triage 一起没了。
+          # 所以规矩落在调用点上：**每个预期会非 0 的调用都必须自带 `|| CODE=$?`**。
+          # 本步只有一种情况自己红：这一层**根本没运行**（模块缺失 / 状态文件没写出来 / 配置错误）。
+          set -uo pipefail
+          mkdir -p audit-out
+
+          # 路径由 locate 的候选探测传进来。万一没传（手工 dispatch、旧 runner），
+          # 这里按同一套候选再探一次 —— 两种落地形态都认，不硬编单一答案。
+          AI="${LOCATE_AI_REVIEW:-}"
+          if [ -z "$AI" ]; then
+            if [ -n "${LOCATE_PREFIX:-}" ]; then
+              AI_CANDIDATES=("contrib/audit/ai-review.mjs" "audit/ai-review.mjs")
+            else
+              AI_CANDIDATES=("audit/ai-review.mjs" "contrib/audit/ai-review.mjs")
+            fi
+            for c in "${AI_CANDIDATES[@]}"; do
+              if [ -f "$c" ]; then AI="$c"; break; fi
+            done
+          fi
+          if [ ! -f "${AI:-}" ]; then
+            echo "::error::找不到 ai-review.mjs（AI_REVIEW='${AI:-<空>}'，前缀='${LOCATE_PREFIX:-<根>}'）：AI 这一层没接上线，宁可红也不静默退成「未启用」。"
+            exit 1
+          fi
+
+          # 凭据四件缺任一 ⇒ 这一层未启用：逐包写 disabled，**一次都不调用脚本**。
+          # QCA_AGENT_VERSION 也在这一闸里：版本没钉住就发出去 = 把闸的语义交给供应商的默认值，
+          # 所以缺它不许退化成 latest。
+          CRED_MISSING=""
+          for k in QODER_PAT QCA_AGENT_ID QCA_AGENT_VERSION QCA_ENVIRONMENT_ID; do
+            [ -n "${!k:-}" ] || CRED_MISSING="$CRED_MISSING $k"
+          done
+          # 下线开关（2026-11-12）：不是 on 就并进同一个闸 —— 下游状态仍是 disabled（降级放行，
+          # 不会把「我们没查」渲染成 CI 故障），但额外落一个 audit-out/ai.mode 让文案能分清
+          # 「主动下线」与「配置缺一」：前者要去打开开关，后者要去补变量，处理方向相反。
+          # bash 兜底默认必须与上面 env 的默认一致（2026-11-12 实测）：夹具/手工起这段脚本时
+          # 环境里没有 AI_REVIEW_ENABLED，兜底写 off 就会让「运行器给 on、裸脚本给 off」两套语义分叉，
+          # 线上能跑、切出来单独跑的判据全红 —— 那正是本仓最贵的那类漂移。
+          if [ "${AI_REVIEW_ENABLED:-on}" = "on" ]; then
+            printf 'on\n' > audit-out/ai.mode
+          else
+            CRED_MISSING="$CRED_MISSING${CRED_MISSING:+ }AI_REVIEW_ENABLED!=on"
+            printf 'off\n' > audit-out/ai.mode
+          fi
+          if [ -n "$CRED_MISSING" ]; then
+            echo "AI 安全员未启用（缺：${CRED_MISSING# }）—— 逐包写 disabled，不调用脚本。"
+          fi
+
+          # 逐包循环。报告按 zip 名定位：scan.mjs 的默认命名是 `<zip 的 basename>.audit.json`
+          # （**含 .zip**），状态与产物一份一包：ai-<zip basename>.status / .json。
+          # 两处都不许 last-wins：`ls -t | head -n1` 会把 A 包配上 B 包的报告（评审 F7），
+          # 单文件 ai.status 会让后一包覆盖前一包 —— 投两包、把干净那包写在后面，
+          # 另一包的 over-budget 就蒸发了。所以「一包包一份状态」是这条闸的覆盖度本身。
+          : > audit-out/ai.codes
+          COUNT=0
+          while IFS= read -r ZIP; do
+            [ -z "$ZIP" ] && continue
+            BASE=$(basename "$ZIP")
+            COUNT=$((COUNT+1))
+            STATUS="audit-out/ai-$BASE.status"
+            OUT="audit-out/ai-$BASE.json"
+            REPORT="audit-out/$BASE.audit.json"
+            if [ -n "$CRED_MISSING" ]; then
+              printf 'disabled\n' > "$STATUS"
+              continue
+            fi
+            ARGS=(run --report "$REPORT" --zip "$ZIP" --out "$OUT" --status "$STATUS")
+            # QCA_PROMPT_SHA 未设 = record-only（脚本把自己算出的 PROMPT_SHA256 记进产物）；
+            # 设了就必须与线上 agent 同源，对不上时脚本在写状态之前 exit 2 —— 那是配置错误。
+            if [ -n "${QCA_PROMPT_SHA:-}" ]; then
+              ARGS+=(--expected-prompt-sha "$QCA_PROMPT_SHA")
+            fi
+            CODE=0
+            # 归零是必须的：`|| CODE=$?` 只在失败那发赋值，不归零会把上一包的退出码当成这一包的。
+            # 带 `||` 也是必须的：runner 给的 -e 会在裸 `node` 非 0 时当场打断整步（见本步开头）。
+            node "$AI" "${ARGS[@]}" || CODE=$?
+            printf '%s %s\n' "$BASE" "$CODE" >> audit-out/ai.codes
+            echo "AI 安全员：$BASE → 退出码 $CODE（状态：$( [ -f "$STATUS" ] && tr -d '\r\n' < "$STATUS" || echo '<没写出>' )）"
+          done < zips.txt
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::found=true 却拿到 0 条待扫清单：AI 这一步无事可做只能是上面的覆盖闸坏了，宁可红。"
+            exit 1
+          fi
+
+          # 收口：每一包都要有状态文件，且值 ∈ 五态（over-budget 是 M1 之后脚本会真写的一个，
+          # 漏进 case 里就是把合法状态判成非法 —— 红在错的位置、错的原因）。
+          BAD=0
+          while IFS= read -r ZIP; do
+            [ -z "$ZIP" ] && continue
+            BASE=$(basename "$ZIP")
+            STATUS="audit-out/ai-$BASE.status"
+            if [ ! -f "$STATUS" ]; then
+              CODE=$(awk -v b="$BASE" '$1==b{print $2}' audit-out/ai.codes)
+              if [ "${CODE:-}" = "2" ]; then
+                echo "::error::AI 安全员：$BASE 配置错误 —— 退出码 2 是 prompt 分叉（线上 agent 的 system prompt 与本文件不同源）或用法错，状态文件在写之前就没了。这不是模型跑败：去查 QCA_PROMPT_SHA 与那个 agent，别去查供应商。"
+              else
+                echo "::error::AI 安全员：$BASE 没写出状态文件（退出码 ${CODE:-未记录}）—— 崩溃或 --status 写不出去，这一层的结论根本不存在。"
+              fi
+              BAD=$((BAD+1))
+              continue
+            fi
+            case "$(tr -d '\r\n' < "$STATUS")" in
+              disabled|ok|failed|untrusted|over-budget) ;;
+              *)
+                echo "::error::AI 安全员：$BASE 的状态不是五态之一（'$(tr -d '\r\n' < "$STATUS")'）。"
+                BAD=$((BAD+1))
+                ;;
+            esac
+          done < zips.txt
+          if [ "$BAD" -gt 0 ]; then
+            exit 1
+          fi
+          echo "AI 安全员收口通过：$COUNT 包都有状态文件（值 ∈ disabled/ok/failed/untrusted/over-budget）；开火位置在 分流决策。"
+
+      # ---------------------------------------------------------------
+      # 4. 定级与分流
+      # ---------------------------------------------------------------
+      - name: 分流决策
+        id: triage
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 多包 PR 取最严（2026-10-13 修；计划 §4 F16）。
+          # 这里原本是 `ls -t audit-out/*.audit.json | head -n1` —— 只拿「时间戳最新的那一份报告」定级，
+          # 而 publish 作业合的是**整条 PR**。于是一条含两份 pending 的 PR，只要最新那份判成 low+first，
+          # 另一份哪怕 high 也会被一起 squash 合并进去；locate 打的 pending_count 从没被任何判据读过。
+          # 现在的判据分两格，方向都是「取严」：
+          #   ① 上不上架只看「有没有命中上架拦截名单」——**任一**包命中就 block（§0 第 1 条原话）；
+          #      一包都不命中，才把「等级 + 首次收录/版本更新 + 撤销覆盖度」交给 audit/risk-rules.mjs
+          #      里那份 decide()。等级与覆盖读数在新模型里是标注，不是判决。
+          #   ② 取最严这件事仍然按包汇总：等级取所有报告里最严的那个，module_id / reasons 逐包列出，
+          #      让人看得出这条 PR 里到底有几个人投稿 —— F16 那个洞不许因为换轴而重新打开。
+          # 没有报告就不许定级（audit-out 为空 → 直接红），不许把「什么都没扫到」当成放行理由。
+          #
+          # AI 那一层（Task 6.1）在这一格消费，不在别处：五种状态要在这里产生五种不同的下游后果
+          # （契约 §2，2026-10-26 去人工化定案）：
+          #   disabled      → **降级放行**：等级不动，只走静态名单，ai_status=degraded，文案「未启用」；
+          #   failed        → **拒该包**：模型调用失败 / 输入读不到 / 产物写不出去，没有可采信读数，
+          #                   与 untrusted / over-budget 同档，action=block / label=auto-rejected；
+          #   ok            → 逐包 raiseLevel 抬级（只升不降），findings 并进 reasons，
+          #                   maliceVerdict 是名单 ∪ 的第二个来源（只有 malicious:true 且引用逐字复验过才加拒）；
+          #   untrusted     → **拒该包**：action=block / label=auto-rejected，ai_status=rejected，
+          #                   reason 明写「判据不可采信」；
+          #   over-budget   → **拒该包**：同上，reason 明写「没看全，不是同意」+ 当前字节数/上限。
+          # 四种「不是 ok」**都不许让本步 exit 1**：把「这一发 AI 层没给结论」渲染成 CI 坏了，
+          # 投稿者只看到一个红叉，既看不到判据也看不到为什么拒。仍然整步红的只有「判据自己跑不成」
+          # （没有报告 / riskLevel 缺或越界 / 状态值不在五态 / 口径对不上）—— 那是我们的故障。
+          #
+          # 红为什么开在这里而不是 AI 那一步：那一步先红会把本步整步跳过（found=='true' 没有 always()），
+          # 那样五态文案出不来、判据全空、PR 一片沉默 —— 判据层才是开火的正确位置。
+          node -e '
+            const fs=require("fs");
+            const path=require("node:path");
+            const {pathToFileURL}=require("node:url");
+            const dir="audit-out";
+            const out=process.env.GITHUB_OUTPUT;
+            const w=(k,v)=>fs.appendFileSync(out,`${k}=${String(v).replace(/\r?\n/g," ")}\n`);
+            const idOf=(r)=> (r.meta && r.meta.id) ? r.meta.id : "(缺失)";
+            const verOf=(r)=> (r.meta && r.meta.version) ? r.meta.version : "";
+            // changeType 的算法只许有一份：绿那一发与红那一发必须报出同一个值。
+            const changeTypeOf=(rs)=>{
+              const u=[...new Set(rs.map((x)=>x.r.changeType||"unknown"))];
+              return u.length===1 ? u[0] : u.sort().join("+");
+            };
+            let names=[];
+            let reports=[];
+            // 判据红的那一发也要先把 output 写完再 exit 1（盘点 G.2；§0.47 留下的那半边）。
+            // 原来写 $GITHUB_OUTPUT 的整段在脚本**末尾**，而每一条 fail-closed 都在它之前 process.exit(1)
+            // ⇒ 红那一发 steps.triage.outputs.* 全空，下游想解释「红叉为什么」只能拿空值渲染 = 一句假陈述。
+            // 写的方向只有一个：fail closed。**红仍然是这一发的结论** —— 退出码一个字没动。
+            // risk 故意留空：本轮没有产出等级。填 high 是把我们的故障说成投稿者的风险，
+            // 填静态那一档是把「AI 没来得及抬级」说成「已经量过」—— 两句都是假陈述。
+            // 下游要区分「没有结论」与「量出来是 X」，靠的是 steps.triage.conclusion，不是这个字段。
+            const writeFailClosed=(m,aboutAi)=>{
+              w("risk","");
+              w("change_type",reports.length ? changeTypeOf(reports) : "");
+              w("module_id",[...new Set(reports.map((x)=>idOf(x.r)))].join(","));
+              w("module_version",[...new Set(reports.map((x)=>verOf(x.r)))].join(","));
+              // 一份报告都没读成时，还能说的只剩「这个 PR 里有几份报告文件」。
+              w("package_count",String(reports.length || names.length));
+              w("ai_note",aboutAi===false ? "" : m);
+              // ai_status 与 risk 同一方向：判据自己跑不成时**没有结论**，留空。
+              // 填 ok 是假话（AI 层可能压根没跑），填 degraded 也不对 —— degraded 的意思是
+              // 「降级放行」，而这一发没有放行。下游要区分「没有结论」与「降级」，
+              // 靠的是 steps.triage.conclusion，不是这一格。
+              w("ai_status","");
+              w("reasons",m);
+              // 这三格永远不过 decide()：红那一发的处置只有一个方向。而 auto-approve 是 publish 作业的门票
+              // （它的 if 认 found 与 action 两个 output）、auto-approved 是标签步会真打上去的颜色 ——
+              // 判据自己没跑成却写出这两格里任何一个，就是把「通道坏了」渲染成「已放行」。
+              // 标签必须是 audit-broken 而不是 auto-rejected（契约 §2.2.1）：「判据自己跑不成」
+              // 是我们的故障，不是这次投稿的结论。写成 auto-rejected 会让投稿者收到一封「你被拒了」
+              // 而实际上该修的是 CI；那正是本仓库那条「把我们的故障说成投稿者的风险」的同一句假陈述。
+              w("action","block"); w("label","audit-broken"); w("needs_human_review","true");
+            };
+            const fail=(m,aboutAi)=>{ console.error(`::error::分流决策：${m}`); writeFailClosed(m,aboutAi); process.exit(1); };
+            const NO_REPORT="found=true 但 audit-out 里没有任何 .audit.json —— 没有报告就不定级，更不放行";
+            (async () => {
+            names=fs.readdirSync(dir).filter((f)=>f.endsWith(".audit.json")).sort();
+            if (names.length===0) {
+              console.error(`::error::${NO_REPORT}`);
+              writeFailClosed(NO_REPORT,false);
+              process.exit(1);
+            }
+            const order={low:1,medium:2,high:3};
+            // 读不懂的报告不是「低风险」。riskLevel 缺失或不在枚举里时按 high 排 ——
+            // 否则排序比较器拿到 undefined 会当成「相等」，一份坏报告就能把整条 PR 顶到 low。
+            // 换轴之后这一格还要往上走一步：等级不再决定上不上架 ⇒ 「按 high 排」不再是任何人的护栏
+            // （一份缺 riskLevel 的报告在新模型里会因为「没命中名单」而被自动放行）。所以这里按
+            // 本步其余 fail-closed 闸的同一方向处理：整步红。等级读不出来 = 这份报告本身不完整，
+            // 「没命中名单」这个读数压根不存在，不许默认成它放过去。
+            const riskOf=(x)=>(typeof x.riskLevel === "string" && order[x.riskLevel] !== undefined) ? x.riskLevel : "high";
+            reports=names.map((f)=>({
+              pkg:f.replace(/\.audit\.json$/,""),
+              r:JSON.parse(fs.readFileSync(dir+"/"+f,"utf8")),
+            }));
+            const pkgs=reports.map((x)=>x.pkg);
+            for (const x of reports) {
+              const lv=x.r.riskLevel;
+              if (typeof lv !== "string" || order[lv] === undefined) {
+                fail(`报告 ${x.pkg}.audit.json 的 riskLevel 读不出来（${JSON.stringify(String(lv).slice(0,40))}）：`
+                  + "等级缺失或不在 low/medium/high 里 = 这份报告不完整，红；不许按「名单没命中」继续走");
+              }
+            }
+
+            // ---- AI 状态：audit-out/ai-<zip basename>.status，一份一包（§0.2-3 不许 last-wins）
+            // <zip basename> 与报告名同源：scan.mjs 写的就是 `<zip name>.audit.json`，含 .zip。
+            const FIVE=["disabled","failed","untrusted","over-budget","ok"];
+            const statusFiles=fs.readdirSync(dir).filter((f)=>/^ai-.*\.status$/.test(f)).sort();
+            const pkgOfStatus=(f)=>f.slice(3,-".status".length);
+            const orphan=statusFiles.filter((f)=>!pkgs.includes(pkgOfStatus(f)));
+            // 口径钉子：两侧 basename 只要漂一个「.zip」，这里必须红。让它绿的后果是「读不到状态文件
+            // → 退成未启用 → AI 层被整个跳过还留着绿勾」，那正是这一层最贵的失效形态。
+            if (orphan.length) fail(`ai-*.status 与扫描报告对不上口径：${orphan.join(", ")} 找不到同名的 .audit.json`
+              + `（报告清单：${pkgs.join(", ")}）—— 两边的 zip basename 口径漂了，不许当成「未启用」放过去`);
+            const ai={};
+            for (const f of statusFiles) {
+              const v=fs.readFileSync(dir+"/"+f,"utf8").trim();
+              if (!FIVE.includes(v)) fail(`${f} 的内容不是五态之一：${JSON.stringify(v)}（只认 ${FIVE.join("/")}）`);
+              ai[pkgOfStatus(f)]=v;
+            }
+            const noStatus=pkgs.filter((p)=>ai[p]===undefined);
+            if (statusFiles.length && noStatus.length) fail(`有 ${noStatus.length} 包没有对应的 ai-*.status：${noStatus.join(", ")}`
+              + " —— AI 步的收口闸没咬住；「缺状态」不等于「没配凭据」，不许退成未启用");
+            // ── 五态消费（契约 §2）：四种「不是 ok」**都不是整步红** ────────────────────────
+            // 旧写法在这里三发 fail()：failed / untrusted / over-budget 全 exit 1。那是把
+            // 「这一发 AI 层没给结论」说成「CI 坏了」—— 投稿者拿到一个红叉，看不到判据，
+            // 也看不到「为什么拒」。契约 §2 把它拆成两个方向：
+            //   ① 降级放行（disabled）：模型后端未配置，只走静态名单，等级不动，记 ai_status=degraded；
+            //   ② 拒该包（failed / untrusted / over-budget）：这一包没有可采信读数，不许放行，
+            //      action=block / label=auto-rejected。failed 与 disabled 不是一回事：前者是
+            //      「配了但没跑成」，后者是「后端没配」，不许把失败指成未启用。
+            // 仍然整步红的只剩「判据自己跑不成」：上面那几道闸（没有报告 / riskLevel 缺或越界 /
+            // 状态值不在五态 / 口径对不上）。**那是我们的故障，不是这次投稿的结论。**
+            // 下线开关的落点（AI 步写 audit-out/ai.mode）：off = 我们按开关主动下线，与
+            // 「凭据四件缺一」必须分开说 —— 前者要去打开开关，后者要去补变量。读不到（手工
+            // dispatch 的旧 run / 本地夹具）就按凭据缺失口径，不红也不猜。
+            let aiMode="";
+            try { aiMode=fs.readFileSync(`${dir}/ai.mode`,"utf8").trim(); } catch { /* 没有这个文件 = 开关语义缺席 */ }
+            const aiOffBySwitch=aiMode==="off";
+            const whyOf=(p)=>{
+              let a=null; try { a=JSON.parse(fs.readFileSync(`${dir}/ai-${p}.json`,"utf8")); } catch { /* 读不到原因就只报状态 */ }
+              return (a && typeof a.reason === "string") ? a.reason.slice(0,200) : "";
+            };
+            const degradedPkgs=pkgs.filter((p)=>ai[p]==="disabled");
+            const rejectedPkgs=pkgs.filter((p)=>ai[p]==="untrusted"||ai[p]==="over-budget"||ai[p]==="failed");
+            // 四句串各用各的：合并成一句就等于只剩一种下游后果（§0.1）。
+            const rejectWhyOf=(p)=>{
+              const head=ai[p]==="untrusted"
+                ? "判据不可采信（schema 或逐字引用复验不过，整份不采信）"
+                : ai[p]==="failed"
+                  ? "AI 未跑成（模型调用失败 / 输入读不到 / 产物写不出去）—— 没有可采信读数，不是「看过了没事」"
+                  : "没看全，不是同意";
+              const r=whyOf(p);
+              return `${p}：AI 安全员${head}${r?`（${r}）`:""}`;
+            };
+            const degradedWhyOf=(p)=>{
+              const head=aiOffBySwitch
+                ? "AI 未启用（已按开关下线：AI_REVIEW_ENABLED 不是 on）"
+                : "AI 未启用（QCA 四件配置缺一：PAT / agent id / agent version / environment id）";
+              const r=whyOf(p);
+              return `${p}：${head}${r?`（${r}）`:""}`;
+            };
+
+            const repByPkg={};
+            for (const x of reports) repByPkg[x.pkg]=x.r;
+            const okPkgs=pkgs.filter((p)=>ai[p]==="ok");
+            const art={};
+            const aiLevel={};
+            let raiseLevel=null;
+            if (okPkgs.length) {
+              // 抬级用的实现必须是 base 里那一份（pin 步钉过的那棵树）；判据只许有一份，不在这里抄第二份。
+              const cands=["audit/ai-review.mjs","contrib/audit/ai-review.mjs"];
+              const hit=cands.find((c)=>fs.existsSync(c));
+              if (!hit) fail(`状态里有 ok，但读不到 ai-review.mjs（已尝试：${cands.join(", ")}）：拿不到 raiseLevel 就不许定级`);
+              const mod=await import(pathToFileURL(path.resolve(hit)).href);
+              if (typeof mod.raiseLevel !== "function") fail(`${hit} 没有导出 raiseLevel：抬级这条判据不在我们 import 的那一份里`);
+              raiseLevel=mod.raiseLevel;
+              for (const p of okPkgs) {
+                const f=`ai-${p}.json`;
+                if (!fs.existsSync(dir+"/"+f)) fail(`状态是 ok 但产物读不到：${f} —— 没有产物就没有「逐字复验过」这回事`);
+                let a;
+                try { a=JSON.parse(fs.readFileSync(dir+"/"+f,"utf8")); } catch (e) { fail(`状态是 ok 但产物解析不了：${f}（${e.message}）`); }
+                if (a.status!==ai[p]) fail(`AI 产物与状态文件不一致：${f} 里的 status 是 ${JSON.stringify(a.status)}，状态文件是 ${JSON.stringify(ai[p])}`);
+                const want=`${p}.audit.json`;
+                if (a.target && a.target.report && path.basename(String(a.target.report))!==want) {
+                  fail(`AI 产物指向的是别的包：${f} 里写的报告是 ${a.target.report}，本格对应的却是 ${want}`);
+                }
+                art[p]=a;
+              }
+            }
+            // 逐包抬级（raiseLevel 只升不降），再进既有的「所有报告取最严」。
+            // agree:true 时模型声明的 risk 不参与；findings 恒空时 declaredRisk 是 agree:false 唯一的落点。
+            for (const p of okPkgs) {
+              const list=(Array.isArray(art[p].findings)?art[p].findings:[]).filter((x)=>x && x.source==="ai");
+              aiLevel[p]=raiseLevel(riskOf(repByPkg[p]), list, art[p].agree === false ? art[p].risk : null);
+            }
+            const risk=reports.map((x)=>(aiLevel[x.pkg]!==undefined ? aiLevel[x.pkg] : riskOf(x.r)))
+              .sort((a,b)=>order[b]-order[a])[0];
+            const changeType=changeTypeOf(reports);
+            let reasons=reports.flatMap((x)=>(x.r.riskReasons||[])
+              .map((y)=> reports.length>1 ? `${x.pkg}: ${y}` : y));
+            // 输入侧「只送投影」那层防护已被撤销（D5b），所以这两根柱子必须留着：
+            // 条数封顶 + 单条长度封顶。那是模型产出的、投稿者能影响的文本进 PR 评论前的最后一道。
+            for (const p of okPkgs) {
+              const list=(Array.isArray(art[p].findings)?art[p].findings:[]).filter((x)=>x && x.source==="ai");
+              reasons=reasons.concat(list.slice(0,10).map((x)=>{
+                const one=`AI 复核：${String(x.message==null?"":x.message).slice(0,200)}`;
+                return reports.length>1 ? `${p}: ${one}` : one;
+              }));
+            }
+            const disabledPkgs=pkgs.filter((p)=>ai[p]==="disabled");
+            // 键名 T6.2 去掉了旧的 llm 前缀，改成 ai_note（写出处与两处消费点一起改；
+            // 只改一半的那一发会让「复核方式」那一句永远拿到空串）。**文案本身一个字没动** ——
+            // 五态怎么开火是 6.1 的资产，改坏了要靠 6.1 那 31 条红来发现。
+            let aiNote;
+            if (!statusFiles.length) {
+              aiNote="AI 安全员这一步没有产物（audit-out 里没有任何 ai-*.status）：本轮只有静态扫描，等级不由 AI 参与";
+            } else if (!okPkgs.length) {
+              // 全非 ok 有两条方向不同的路，文案不许合并（契约 §2 表 + §3.5）：
+              //   degraded（disabled）⇒ 后端未配置，降级放行，但必须明写「AI 未参与」；
+              //   rejected（failed / untrusted / over-budget）⇒ 这一发压根没成立，明写「判据不成立」。
+              // failed 与 disabled 也必须分开：前者是「配了但没跑成」，说成「未启用」会让运维
+              // 去查凭据而不是查模型 —— 那是把一次调用失败指错到另一个配置项上。
+              aiNote = rejectedPkgs.length
+                ? "本次 AI 安全员未参与（判据不成立）：只过了静态恶意名单"
+                : `AI 安全员未启用（${aiOffBySwitch
+                      ? "已按开关下线：AI_REVIEW_ENABLED 不是 on"
+                      : "QCA 四件配置缺一：PAT / agent id / agent version / environment id"}）：本轮只有静态扫描，等级不由 AI 参与`;
+            } else {
+              const changed=okPkgs.some((p)=>order[aiLevel[p]]>order[riskOf(repByPkg[p])]);
+              // 立场与效果是两件事，不能共用一个分支（2026-10-16 CI run 38890758068 实测）：
+              // 那一条 canary 的产物是 agree:false + 5 条 high findings，而静态本来就是 high，
+              // raiseLevel 抬不动 ⇒ 旧写法落到「同意静态结论」那一句 —— 把模型明确说过的「不同意」
+              // 抹成了「同意」。等级未抬是**无从再抬**，不是同意。
+              const disagreed=okPkgs.filter((p)=>art[p].agree === false);
+              aiNote=changed
+                ? `AI 安全员已复核（每条引用都逐字复验过送出去的那一份原文）：不同意静态结论，等级已按更严处理抬到 ${risk}`
+                : disagreed.length
+                  ? "AI 安全员已复核（每条引用都逐字复验过送出去的那一份原文）：不同意静态结论，但没有提出比静态更严的等级，等级未抬；AI 只能加严、无权放行"
+                  : "AI 安全员已复核（每条引用都逐字复验过送出去的那一份原文）：同意静态结论，等级未抬；AI 只能加严、无权放行";
+              // 混合形态不可能由脚本产生，但也不许被写成「AI 同意」—— 按「有 N 包没有 AI 意见」呈现。
+              if (disabledPkgs.length) aiNote+=`；另有 ${disabledPkgs.length} 包没有 AI 意见（未启用）`;
+              if (rejectedPkgs.length) aiNote+=`；另有 ${rejectedPkgs.length} 包 AI 判据不成立（该包按拒处理）`;
+            }
+            // ai_status 是契约 §2 / §3.5 要求写出的那一格，供回执与 PR 正文明写
+            // 「本次 AI 安全员未参与（原因），只过了静态恶意名单」。三值取最坏的那一档：
+            // rejected > degraded > ok —— 混一轮里只要有一包判据不成立，整轮就不许说成 ok。
+            const aiStatus = rejectedPkgs.length ? "rejected"
+              : (degradedPkgs.length || !okPkgs.length) ? "degraded" : "ok";
+            // 五态的拒因与降级因都要进 reasons：评论层逐条列出拒因（§2.2-2），
+            // 而「没跑成」那一类以前只活在会过期的 runner 日志里。
+            reasons=reasons.concat(rejectedPkgs.map(rejectWhyOf));
+            reasons=reasons.concat(degradedPkgs.map(degradedWhyOf));
+            w("risk",risk); w("change_type",changeType);
+            w("module_id",[...new Set(reports.map((x)=>idOf(x.r)))].join(","));
+            w("module_version",[...new Set(reports.map((x)=>verOf(x.r)))].join(","));
+            w("package_count",String(reports.length));
+            w("ai_note",aiNote);
+            w("ai_status",aiStatus);
+            w("reasons",reasons.join("；"));
+
+            // ── 分流判据：恶意行为轴（设计文档 §2 / §4 / §13.5；用户 2026-10-21 拍的四条）────────────
+            // 唯一决定上不上架的是「命中没命中上架拦截名单」，不是等级：命中 ⇒ block；名单外的一切
+            // （含 root 模块正当功能本身那批 high）⇒ 由 audit/risk-rules.mjs 里那份 decide() 定处置，
+            // 而那份 decide() 同时还守着 update/unknown 这两格（2026-12 安全口径改造后撤销记录不再拦自动放行，只在 reason 点名）—— 换轴绕不过去。
+            //
+            // 判据只许有一份 ⇒ 这里 import 真实现，不在 YAML 里抄第二份 classifyMalice/decide。
+            // 为什么不选「直接读报告里那格 decision」：scan.mjs 跑在 AI **之前**，那份 decision 的
+            // aiMalice 恒为 null（scan.mjs 自己写着「恶意通道的 ∪ 发生在 audit.yml 分流决策这一格」），
+            // 读它等于在接线这一格把 §0 第 1 条里「∪ AI 恶意结论」那半支取消掉；那半支只有拒的权力，
+            // 取消它只会让名单比定案的更窄 —— 方向是放宽，所以这一格必须自己把 ∪ 补全。
+            const RR_CANDS=["audit/risk-rules.mjs","contrib/audit/risk-rules.mjs"];
+            const rrHit=RR_CANDS.find((c)=>fs.existsSync(c));
+            if (!rrHit) fail(`读不到上架拦截名单的判据实现（已尝试：${RR_CANDS.join(", ")}）：`
+              + "拿不到 classifyMalice/decide 就不许定级，更不许「退化成按等级判」");
+            const { classifyMalice, decide } = await import(pathToFileURL(path.resolve(rrHit)).href);
+            if (typeof classifyMalice !== "function" || typeof decide !== "function") {
+              fail(`${rrHit} 没同时导出 classifyMalice 与 decide：名单与处置不在我们 import 的那一份里`);
+            }
+            // 逐包判名单，取严在 YAML 这一层聚合（与 risk 取最严、changeTypeOf 同一层、同一口径）。
+            // 两道 fail-closed，方向与本步其余闸一致（红 = 不放行，不是「按名单外处理」）：
+            //   ① 报告里没有 malice 那一格 ⇒ 这份报告不是带名单判据的扫描器写的，「未命中」这个读数
+            //      压根不存在，不许默认成它放过去；
+            //   ② 状态是 ok 而产物里没有 maliceVerdict ⇒ 名单上 AI 那一支没有读数，这一发跑的其实是
+            //      比定案更窄的名单 —— 正是「代码换了、接线没换」那个形状，红。
+            const maliceOf=(x)=>{
+              const m=x.r.malice;
+              if (!m || typeof m!=="object" || Array.isArray(m) || typeof m.malicious!=="boolean") {
+                fail(`报告 ${x.pkg}.audit.json 里没有 malice 那一格（或它的 malicious 不是布尔）：静态扫描`
+                  + "没跑上架拦截名单的判据 ⇒ 这里没有「未命中名单」这个读数，不许按名单外放过去");
+              }
+              const hasVerdict=ai[x.pkg]==="ok";
+              if (hasVerdict) {
+                const v=art[x.pkg].maliceVerdict;
+                if (!v || typeof v!=="object" || Array.isArray(v) || typeof v.malicious!=="boolean") {
+                  fail(`AI 产物 ai-${x.pkg}.json 的状态是 ok，却没有 maliceVerdict 那一格：名单上 AI 那一支`
+                    + "没有读数 ⇒ 这一发跑的是比定案更窄的名单，不许把它读成「AI 说了不是」");
+                }
+              }
+              const cm=classifyMalice(x.r.findings, hasVerdict ? art[x.pkg].maliceVerdict : null);
+              if (!cm || typeof cm.malicious!=="boolean") {
+                fail(`classifyMalice(${x.pkg}) 没给出布尔读数：判据换了形状，接线跟上之前不许定级`);
+              }
+              if (m.malicious===true && cm.malicious===false) {
+                fail(`报告 ${x.pkg}.audit.json 自述命中上架拦截名单，而用同一份判据重算它自己的 findings 说不命中：`
+                  + "findings 与它的 malice 那格对不上 = 判据收到的东西不全，不许按「没命中」放过去");
+              }
+              return cm;
+            };
+            const malices=reports.map((x)=>({pkg:x.pkg, m:maliceOf(x)}));
+            const hitPkgs=malices.filter((x)=>x.m.malicious);
+            // 取严（§0 第 1 条原话「任一命中就不上架」）：**任一**包命中就 block ——
+            // 不是「全部命中」，也不是「取最严那一份报告」。AI 那一支只往 hits 里加（§2 的不变量）。
+            const malice=hitPkgs.length ? {
+              malicious:true,
+              hits:hitPkgs.flatMap((x)=>(Array.isArray(x.m.hits)?x.m.hits:[]).map((h)=>({pkg:x.pkg,...h}))),
+              basis:[...new Set(hitPkgs.flatMap((x)=>(Array.isArray(x.m.basis)?x.m.basis:[])))],
+              reason:hitPkgs.map((x)=>`${reports.length>1?`${x.pkg}: `:""}${x.m.reason||"命中上架拦截名单"}`).join("；"),
+            } : {
+              malicious:false, hits:[],
+              basis:[...new Set(malices.flatMap((x)=>(Array.isArray(x.m.basis)?x.m.basis:[])))],
+              reason:`${reports.length>1?`${reports.length} 份报告逐包判过，没有一份命中：`:""}${(malices[0]&&malices[0].m.reason)||"未命中上架拦截名单"}`,
+            };
+            // 撤销记录（revokedBundledRefs）仍按 scan.mjs 同一口径汇成 coverage 传给 decide()：
+            // 2026-12 安全口径改造后它不再拦自动放行，但会在 decision.reason 里点名被撤销的条目（透明不静默）。
+            const revoked=reports.flatMap((x)=>(Array.isArray(x.r.revokedBundledRefs)?x.r.revokedBundledRefs:[]));
+            // 覆盖缺口只进文案（2026-12-20 统一口径）：危险行为没命中时，包内容读不全（加密 / 不支持
+            // 压缩方式 / 解压失败 / 嵌套容器未完全展开）也一律放行；读数早在各自报告的
+            // annotation.coverageGaps 里，这里逐包汇总以避免结论文案把它吞掉。
+            const coverage={ revokedCount:revoked.length,
+              revokedEntries:[...new Set(revoked.map((e)=>e&&e.resolvedEntry).filter((s)=>typeof s==="string"&&s))],
+              coverageGaps:[...new Set(reports.flatMap((x)=>(x.r.annotation&&Array.isArray(x.r.annotation.coverageGaps))?x.r.annotation.coverageGaps:[]))] };
+            const d=decide(risk,changeType,coverage,malice);
+            // 命中名单却给出非 block ⇒ 「取严」这一格在被改宽。红，不猜。
+            if (malice.malicious && d.action!=="block") {
+              fail(`名单命中而 decide() 给出的处置是 ${JSON.stringify(String(d.action).slice(0,32))}：`
+                + "「取严：任一命中就不上架」在被改宽，这一步不许放行");
+            }
+            // ── 契约 §2：untrusted / over-budget ⇒ **拒该包**，不是整步红 ──────────────────
+            // 这两态的共性是「这一发压根没有可采信的读数」：untrusted 是 schema / 逐字引用
+            // 复验不过，over-budget 是原文没送全。把「没有读数」当成「没命中名单」就是 §0 那条
+            // 「不许把没意见当同意」的同一个错法，只是发生在 AI 这一层。
+            //
+            // 所以这一格**不过 decide()**：decide() 判的是「名单命中没命中」，而这里连名单
+            // 那一支的读数都不存在 —— 拿一个不存在的读数去喂判据，等于给「算错方向」留位置。
+            // 处置直接写成 block / auto-rejected（与 decide() 的 block 分支同形），理由进 reasons。
+            // 仍然 exit 0：这不是 CI 坏了，这是本次投稿的结论。
+            let action=d.action, label=d.label;
+            let needsHumanReview = d.needsHumanReview===false ? "false" : "true";
+            if (rejectedPkgs.length) {
+              if (action!=="block") {
+                action="block"; label="auto-rejected"; needsHumanReview="false";
+                console.error(`::notice::AI 判据不成立（${rejectedPkgs.join(", ")}）⇒ 该包按拒处理：`
+                  + "decide() 本来给的是放行，但这一轮有包没有可采信的读数");
+              }
+            }
+            // 这里一个「放行」的字面量都不写：action / label 全部来自 import 进来的那份判据，
+            // needs_human_review 反过来写（认不出 false 就是 true）—— 未知形状一律按不放行。
+            w("action",action); w("label",label);
+            w("needs_human_review", needsHumanReview);
+            })().catch((e)=>{
+              // 判据自己出问题 = 红。兜成「按静态结论继续」等于把这道闸交给故障。
+              const m=`分流决策异常：${e && e.message ? e.message : String(e)}`;
+              console.error(`::error::${m}`);
+              // 异常这一路不算 AI 层的说法（它可能压根没走到 AI 那几格），所以不占 ai_note ——
+              // 留空时评论层有它自己那句「分流这一步没写出复核方式」，比在这里编一句准确。
+              writeFailClosed(m,false);
+              process.exit(1);
+            });
+          '
+
+      # ---------------------------------------------------------------
+      # 4-b. 处置台账核对（三处拦截里的 CI 侧那道；判据在 scripts/dispositions.mjs，
+      # 与 build-index 的推导、Worker 的提交入口共用同一份实现，不在此处另写一遍）。
+      #
+      # 命中时这一步**仍然成功**：它只产结论，红由 approve 判。
+      # 让扫描作业因为黑名单而崩掉，会把 report / 标签 / 贴回 PR 的报告一起带走，
+      # 投稿者只看到一个红叉而不知道为什么被拒。
+      # ---------------------------------------------------------------
+      - name: 处置台账核对（下架 / 黑名单）
+        id: dispose
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        env:
+          BASE_SHA: ${{ steps.pin.outputs.base_sha }}
+          PREFIX: ${{ steps.locate.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          P="${PREFIX:+$PREFIX/}"
+          node "${P}scripts/disposition-check.mjs" --github-output \
+            --base "$BASE_SHA" \
+            --ledger "${P}json/dispositions.json" \
+            --pending-dir "${P}pending"
+
+      # ---------------------------------------------------------------
+      # 5. 把报告贴到 PR
+      # ---------------------------------------------------------------
+      # 这一格与下面**评论、标签两格**是判据红之后仍要跑的三步，都挂 `!cancelled()`。
+      # 动机是 run 38908245528 实测到的形状：分流决策按设计判红之后，`上传报告` 与后面三步全 `skipped`，
+      # 于是最该留证据的那一发（整份 `audit-out/`：扫描报告 + AI 五态产物）只活在会过期的 runner 日志里，
+      # 而投稿者屏幕上只有一个红叉。
+      # 这里放宽的是**呈现位与证据位**：artifact 是原样落盘的字节，评论是给人读的文本，标签是队列里的颜色 ——
+      # 三样都不参与批准，`approve` 读的是 job outputs 而不是这三步，`publish` 只认 `auto-approve`。
+      # 评论与标签两步能跟着加，是欠的三件事补齐了（2026-10-17，两条 run 实测）：
+      #   ① 「分流整步被跳过」那一发由 run 39007438609 量到（`proof` 先红 ⇒ 11 格 output 天然全空），
+      #      所以「有没有结论」**只读 steps.triage.conclusion**，不许读 `risk` 空不空 —— 两种空长得一样、
+      #      意思相反：failure 有 fail-closed 写齐的字面量处置，''(skipped) 什么都没人写过；
+      #   ② intro 现在按那三种结论分叉，「本轮没有结论」那一支不念等级、不念处置，并点名先红的是哪一步；
+      #   ③ 依据条数、模块 id 个数、复核方式长度都过了 seal（≤10 条 / 单条 ≤200），
+      #      藏了多少要点名 —— 静默变短等于让人以为没人说过话。
+      # 标签那格另有一条：LABEL 为空时直接 return，不许拿空串去 addLabels（那是 API 报错，
+      # 会把「通道自己坏了」伪装成「打标签这一步挂了」）。
+      # 判据位（scan / ai / 分流 / 处置台账 / 上传待合并 pending）仍然不放宽，分法不变。
+      - name: 上传报告
+        if: ${{ !cancelled() && steps.locate.outputs.found == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-audit-report
+          path: audit-out/
+
+      # publish job 需要拿到本次变更的 pending 元数据才能调 build-index.mjs 合并，
+      # 因此把它一并存成 artifact（两个 job 之间只有 artifact 是可靠的传递通道）。
+      - name: 上传待合并 pending
+        if: steps.locate.outputs.found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pending-to-publish
+          path: pending-changed/pending/
+          if-no-files-found: warn
+
+      # 只有 PR 事件有 PR 可评论：手动触发那一条路上 context.issue.number 解析成 0，
+      # createComment 直接 404（2026-10-16 run 38890758068 实测），整条作业因通道而红，
+      # 读不出「这批包过没过检」。不跑，而不是跑了再炸。
+      - name: 发布 PR 评论
+        if: github.event_name == 'pull_request' && !cancelled() && steps.locate.outputs.found == 'true'
+        uses: actions/github-script@v7
+        env:
+          TRIAGE_CONCLUSION: ${{ steps.triage.conclusion }}
+          PROOF_CONCLUSION: ${{ steps.proof.conclusion }}
+          SCAN_CONCLUSION: ${{ steps.scan.conclusion }}
+          AI_CONCLUSION: ${{ steps.ai.conclusion }}
+          DISPOSE_CONCLUSION: ${{ steps.dispose.conclusion }}
+          DISPOSITION: ${{ steps.dispose.outputs.hit }}
+          DISPOSITION_REASON: ${{ steps.dispose.outputs.why }}
+          RISK: ${{ steps.triage.outputs.risk }}
+          ACTION: ${{ steps.triage.outputs.action }}
+          LABEL: ${{ steps.triage.outputs.label }}
+          CHANGE_TYPE: ${{ steps.triage.outputs.change_type }}
+          AI_NOTE: ${{ steps.triage.outputs.ai_note }}
+          MODULE_ID: ${{ steps.triage.outputs.module_id }}
+          PACKAGE_COUNT: ${{ steps.triage.outputs.package_count }}
+          REASONS: ${{ steps.triage.outputs.reasons }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const dir = 'audit-out';
+            // 与 triage 同一口径：开关 off 与凭据缺失都写 disabled，文案分开。
+            let aiMode = '';
+            try { aiMode = fs.readFileSync(dir + '/ai.mode', 'utf8').trim(); } catch { /* 没有就按凭据缺失口径 */ }
+            const aiOffBySwitch = aiMode === 'off';
+            const FENCE = '`'.repeat(3);
+            const namesOf = (suffix) => (fs.existsSync(dir)
+              ? fs.readdirSync(dir).filter((f) => f.endsWith(suffix)).sort()
+              : []);
+            const stem = (f, suffix) => f.slice(0, f.length - suffix.length);
+
+            // 逐包（Task 6.2）：这一步原本只贴排序后的第一份 .audit.md，多包 PR 里另外几份
+            // 只在文案里被承认「存在于 artifact」。工单 §0 那条验收要的是：陌生人只读这条评论
+            // 就能回答「AI 这一层跑没跑 / 它对哪几包说了什么 / 它实际被喂进去多少东西」——
+            // 少贴一包，第二问就答不上。包清单 = 静态报告与 AI 产物的并集，两份都要有块。
+            const mdPkgs = namesOf('.audit.md').map((f) => stem(f, '.audit.md'));
+            // 产物名 = ai-<zip basename>.json（AI 步写死的口径，含 .zip）。剥壳要用「去尾缀 + 去前缀」，
+            // 不能拿 stem(f,'ai-') 那种「砍最后三个字符」的写法顶替：它把 'ai-demo.zip' 切成 'ai-demo.'，
+            // 于是凭空多出一包、真正的包反而没块 —— 与 6.1 那两条 basename 钉子是同一个病。
+            const aiPkgs = namesOf('.json')
+              .filter((f) => /^ai-.*\.json$/.test(f))
+              .map((f) => stem(f, '.json').slice('ai-'.length));
+            const pkgs = [...new Set(mdPkgs.concat(aiPkgs))].sort();
+
+            // 变更类型现在是「本 PR 内所有报告的并集」（会出现 first+update 这种值），
+            // 所以标签要做映射：把判据的内部拼法原样贴给投稿者看，等于让他读我们的变量名。
+            const CT = { first: '首次收录', update: '版本更新', unknown: '未知' };
+            const ctLabel = (s) => String(s || '').split('+').map((x) => CT[x] || x).join('＋') || '未知';
+            const COUNT = Number(process.env.PACKAGE_COUNT || 1);
+
+            // ---- 三件封顶（§2 Step 1）：每块一个上限，整条正文一个总上限。
+            // GitHub 评论的硬上限是 65536 字符，超了 createComment 直接被 API 拒 —— 那是
+            // 「整条 PR 上一片沉默」，比贴不全更糟。60000 是留了 5536 余量的读数。
+            const MD_MAX = 12000;
+            // AI 块的上限要**大于「装满白名单」的那一发**（10 条 findings × 200 + 10 条 omitted × 200
+            // 实测约 9.5K），否则正常的大产物也会被切成半截 JSON —— 那一刀该落在超长自由文本上，
+            // 不该落在可核验的读数上。
+            const AI_MAX = 12000;
+            const BODY_MAX = 60000;
+            const RESERVE = 700; // 给「这些包没贴出来」那一句留位置，别让那句自己把上限顶穿
+            const TRUNC = '…（本节已截断，完整报告见 workflow artifact：module-audit-report）';
+
+            // ---- 封口：条数 ≤10、单条 ≤200。抄 分流决策 里那句 slice(0,10) + slice(0,200)，
+            // 不在这里发明第二份口径 —— 那是「模型产出的、投稿者能影响的文本进 PR 评论前的
+            // 最后一道」的评论层另一半。控制序列一并洗掉：白名单里的串也可能是投稿者起的条目名。
+            const CAP_ITEMS = 10;
+            const CAP_TEXT = 200;
+            const seal = (v) => (v === null || v === undefined ? ''
+              : String(v).replace(/[\u0000-\u001f\u007f]/g, ' ')).slice(0, CAP_TEXT);
+            const numOf = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+            const boolOf = (v) => (typeof v === 'boolean' ? v : null);
+            const strOf = (v) => (v === null || v === undefined || v === '' ? null : seal(v));
+
+            // 上面那把 seal 只管白名单里的串；**intro 那几行是原样插值的**，而 REASONS 与
+            // MODULE_ID 都不是我们自己造的串（trimSnippet 只压空白、不转义 `<`，module.prop 的
+            // id 由投稿者写）。不中和的话，一句 `</details>` 就能提前关掉别人的折叠块、
+            // 再开一个自己的 —— 而这条评论是渲染给人看的判据现场。
+            // 只做中和（& 先转，避免二次转义），**不删字**：删了没人知道投稿者写过什么。
+            const inert = (v) => String(v === null || v === undefined ? '' : v)
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;').replace(/>/g, '&gt;')
+              .replace(/`/g, '&#96;')
+              .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ');
+
+            // ---- 字段白名单（工单 §2 Step 1 点名的那一份；这是白名单，不是黑名单）。
+            // 禁止 `JSON.stringify(artifact)` 整包贴：产物里的 reason / problem.raw /
+            // problem.bad[].quote / findings[].message 都是「模型转述过的、投稿者能影响的文本」，
+            // 原样进 PR 评论 = 二次注入。上游 ai-review 侧 sanitize 过这件事，评论层不许依赖它 ——
+            // 判据只许有一份，但**封口**不许只有一层。
+            const pickFinding = (x) => ({
+              ruleId: seal(x && x.ruleId),
+              severity: seal(x && x.severity),
+              file: seal(x && x.file),
+              line: numOf(x && x.line),
+            });
+            const SHAPE_KEYS = ['textEntries', 'binaryDigestEntries', 'polyglotAsText',
+              'nonTextRerouted', 'forensicsRowsSent'];
+            const pickBrief = (b) => (b && typeof b === 'object' ? {
+              byteSize: numOf(b.byteSize),
+              neededBytes: numOf(b.neededBytes),
+              corpusFiles: numOf(b.corpusFiles),
+              fileCount: numOf(b.fileCount),
+              overBudget: boolOf(b.overBudget),
+              budgetBasis: strOf(b.budgetBasis),
+              omitted: (Array.isArray(b.omitted) ? b.omitted : []).slice(0, CAP_ITEMS)
+                .map((o) => ({ name: seal(o && o.name), bytes: numOf(o && o.bytes), reason: seal(o && o.reason) })),
+              shapes: SHAPE_KEYS.reduce((acc, k) => { acc[k] = numOf(b.shapes && b.shapes[k]); return acc; }, {}),
+              sections: (Array.isArray(b.sections) ? b.sections : []).slice(0, CAP_ITEMS).map(numOf),
+            } : null);
+            const pickMeta = (m) => {
+              // 「有什么记什么」的那一格：只留标量，串一样过封口（sessionId/eventId 是服务端给的）。
+              if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
+              const out = {};
+              for (const [k, v] of Object.entries(m)) {
+                if (typeof v === 'number' || typeof v === 'boolean' || v === null) out[seal(k)] = v;
+                else if (typeof v === 'string') out[seal(k)] = seal(v);
+              }
+              return out;
+            };
+            const pickAi = (a) => ({
+              status: seal(a.status),
+              reasonCode: strOf(a.reasonCode),
+              staticRiskLevel: strOf(a.staticRiskLevel),
+              levelAfterAi: strOf(a.levelAfterAi),
+              agree: boolOf(a.agree),
+              risk: strOf(a.risk),
+              backend: strOf(a.backend),
+              model: strOf(a.model),
+              promptSha256: strOf(a.promptSha256),
+              // 顶层这一格的**真位置在 `brief.budgetBasis`**（`ai-review.mjs` 只把它写进 briefMeta），
+              // 旧写法 `strOf(a.budgetBasis)` 永远拿到 null —— 键集用例只钉「键在不在」，钉不出「键有没有值」。
+              // 顶层优先、缺则回落到 brief：**键一个不增减**（「缺的写成 null 而不是消失」这条契约留着）。
+              budgetBasis: strOf(a.budgetBasis == null ? (a.brief || {}).budgetBasis : a.budgetBasis),
+              findings: (Array.isArray(a.findings) ? a.findings : []).slice(0, CAP_ITEMS).map(pickFinding),
+              brief: pickBrief(a.brief),
+              meta: pickMeta(a.meta),
+            });
+
+            const FIVE = ['disabled', 'ok', 'failed', 'untrusted', 'over-budget'];
+            const statusOf = (p) => {
+              const f = `${dir}/ai-${p}.status`;
+              if (!fs.existsSync(f)) return null;
+              const v = seal(fs.readFileSync(f, 'utf8').trim());
+              return FIVE.includes(v) ? v : '未知状态值（原文不贴）';
+            };
+
+            function mdBlock(p) {
+              const head = `<details><summary>静态报告 · ${p}</summary>\n\n`;
+              const f = `${p}.audit.md`;
+              if (!fs.existsSync(`${dir}/${f}`)) {
+                return `${head}（这一包没有 ${f}：只有 AI 产物，静态报告读不到）\n\n</details>\n`;
+              }
+              const md = fs.readFileSync(`${dir}/${f}`, 'utf8');
+              const over = md.length > MD_MAX;
+              return `${head}${over ? md.slice(0, MD_MAX) : md}\n${over ? `\n${TRUNC}\n` : ''}</details>\n`;
+            }
+
+            function aiBlock(p) {
+              const head = `<details><summary>AI 安全员 · ${p}</summary>\n\n`;
+              const artFile = `ai-${p}.json`;
+              const st = statusOf(p);
+              if (!fs.existsSync(`${dir}/${artFile}`)) {
+                // 没有产物也要有一句话说清「为什么没有」—— 留白会被读成「AI 看了但没意见」。
+                const why = st === null ? '没有 ai-*.status：AI 安全员这一步没有产物'
+                  : st === 'disabled' ? (aiOffBySwitch
+                      ? '状态 disabled（AI 未启用：已按开关下线，AI_REVIEW_ENABLED 不是 on）'
+                      : '状态 disabled（AI 未启用：QCA 四件配置缺一）')
+                    : `状态 ${st}：这一发没有写出产物 JSON`;
+                return `${head}本轮没有 AI 产物 —— ${why}。\n\n</details>\n`;
+              }
+              let a = null;
+              try {
+                const raw = JSON.parse(fs.readFileSync(`${dir}/${artFile}`, 'utf8'));
+                if (raw && typeof raw === 'object' && !Array.isArray(raw)) a = raw;
+              } catch { a = null; }
+              if (!a) {
+                // 解析错误的原文不回显：那里面就是投稿者可控的字节。
+                return `${head}本轮没有 AI 产物 —— ${artFile} 读不出来（JSON 解析失败，原文不贴）。\n\n</details>\n`;
+              }
+              const json = JSON.stringify(pickAi(a), null, 2);
+              const over = json.length > AI_MAX;
+              return `${head}${FENCE}json\n${over ? json.slice(0, AI_MAX) : json}\n${FENCE}\n`
+                + `${over ? `\n${TRUNC}\n` : ''}</details>\n`;
+            }
+
+            // ---- 本轮「有没有结论」由 steps.triage.conclusion 说，不由 risk 空不空说。
+            // 两种空长得一样但意思相反（2026-10-17 两条 run 实测）：
+            //   failure = 分流跑了、判不动，自己红的 —— 那一发有 #48 写齐的 11 格 fail-closed 判据可读；
+            //   ''(skipped) = 分流整步没运行 —— 没有任何一格被人写过，此时贴「风险等级：（空）」
+            //   或替它念一句「⛔ 中/高风险」都是在替一个我们没量过的等级说话。
+            const TRIAGE = String(process.env.TRIAGE_CONCLUSION || '');
+            const STEP_NAMES = [
+              ['验 pending 凭据与来源复核', 'PROOF_CONCLUSION'],
+              ['运行 scan.mjs', 'SCAN_CONCLUSION'],
+              ['AI 安全员复核', 'AI_CONCLUSION'],
+              ['处置台账核对（下架 / 黑名单）', 'DISPOSE_CONCLUSION'],
+            ];
+            const brokenStep = STEP_NAMES.find(([, k]) => {
+              const v = String(process.env[k] || '');
+              return v !== '' && v !== 'success';
+            });
+
+            // 条数与单条长度这两根柱子原来只量绿那一发；fail-closed 的 reasons 是我们自己的
+            // 异常文本，包数与条数都没有上限（盘点 G.2 前提 ③）。沿用上面那把 seal，不在这里
+            // 发明第二个口径，只补「藏了几条要点名」——静默变短等于让人以为没人说过话。
+            const capItems = (s, sep) => {
+              const all = String(s === null || s === undefined ? '' : s).split(sep)
+                .map((x) => seal(x)).filter((x) => x !== '');
+              const kept = all.slice(0, CAP_ITEMS);
+              return { text: kept.join(sep), hidden: all.length - kept.length };
+            };
+            const capOne = (s) => {
+              const raw = String(s === null || s === undefined ? '' : s);
+              const one = seal(raw);
+              return { text: one, hidden: raw.length > one.length ? raw.length - one.length : 0 };
+            };
+            const moreNote = (n, what) => (n > 0 ? `…（另有 ${n} ${what}未列出，完整见 artifact：module-audit-report）` : '');
+
+            const idsCap = capItems(process.env.MODULE_ID, ',');
+            const reasonsCap = capItems(process.env.REASONS, '；');
+            const aiNoteCap = capOne(process.env.AI_NOTE || '（分流这一步没写出复核方式：AI 那一层没有可呈现的文案）');
+
+            const head = `- 本 PR 内投稿数：**${COUNT}**\n`
+              + `- 模块 id：\`${inert(idsCap.text)}\`${moreNote(idsCap.hidden, '个')}\n`;
+            const verdict = (risk, riskNote, changeType) => head
+              + `- 静态标注等级（只表示扫出的提示数量，不等于上架结论）：**${risk}**${riskNote}\n`
+              + `- 变更类型：**${changeType}**\n`
+              + `- 处置：**\`${process.env.ACTION}\`** / 标签 \`${process.env.LABEL}\`\n`
+              + `- 依据：${inert(reasonsCap.text)}${moreNote(reasonsCap.hidden, '条')}\n`
+              + `- 复核方式：${inert(aiNoteCap.text)}${moreNote(aiNoteCap.hidden, '字')}\n`;
+
+            // ---- 给投稿者看的人话摘要：只把已有读数翻译成中文，不改任何判定 ----
+            // 投稿者多数不是安全工程师；原来开头直接甩 HIGH / auto-approve / 16 条 high 级发现，
+            // 「风险等级 HIGH」与「已自动合入」放在一起还会自相矛盾。这里先讲结论、再讲机器查了什么，
+            // 把内部术语统一收进下面的「技术读数」折叠块；结构化细节块（静态报告 · / AI 安全员 ·）
+            // 原样保留，harvest-evidence.mjs 与既有用例仍按原格式解析。
+            const safeJson = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } };
+            const reports = {};
+            for (const p of pkgs) {
+              const rep = safeJson(`${dir}/${p}.audit.json`);
+              if (rep && typeof rep === 'object') reports[p] = rep;
+            }
+            const allReports = Object.values(reports);
+            const manifest = (() => {
+              const m = safeJson(`${dir}/zips/manifest.json`);
+              return Array.isArray(m) ? m : [];
+            })();
+            const pendingFor = (pkg) => {
+              const rec = manifest.find((x) => x && typeof x === 'object'
+                && (String(x.zip || '').split(/[\\/]/).pop() === pkg
+                  || `${x.id || ''}-${x.versionCode || ''}.zip` === pkg));
+              if (!rec || typeof rec.pending !== 'string' || !rec.pending) return null;
+              const data = safeJson(rec.pending) || safeJson(path.join(process.cwd(), rec.pending)) || null;
+              if (!data || typeof data !== 'object') return null;
+              return { data, versionCode: rec.versionCode };
+            };
+            const pendings = pkgs.map(pendingFor).filter(Boolean);
+            const RULE_ZH = {
+              // 上架拦截名单（真正决定拦不拦的那一份）
+              PIPE_TO_SHELL: '把网络或管道里的内容直接喂给 shell 执行',
+              DOWNLOAD_THEN_EXEC: '先下载再执行（下载的东西审核时看不到）',
+              DOWNLOAD_TO_MODULE_EXEC: '下载到模块目录后再执行',
+              OBFUSCATED_DECODE_EXEC: '先解码再直接执行（隐藏真正内容）',
+              SELINUX_DISABLE: '关闭 SELinux（系统安全防护）',
+              EXEC_INDIRECT: '通过变量间接执行命令，看不清执行的是谁',
+              WRITE_SYSTEM_VENDOR: '往系统分区 /vendor 写文件',
+              STRUCT_SYMLINK: '压缩包里带有符号链接',
+              STRUCT_UNSAFE_PATH: '压缩包里有绝对路径或 ../ 越界路径',
+              STRUCT_DUPLICATE_NAME: '压缩包里有重名文件（解压时谁覆盖谁说不准）',
+              STRUCT_ZIP_BOMB: '压缩比异常（疑似 zip 炸弹）',
+              INLINE_REMOTE_EXEC: '不落地就直接执行远程代码',
+              RAW_BLOCK_WRITE: '直接写系统裸分区 /dev/block',
+              NET_REDIRECT_WITH_MAC_RELAX: '网络流量被改道，同时放松了 SELinux',
+              // 能力/功能标签（只说明模块会做什么，不等于恶意）
+              STRUCT_BINARY: '包内含二进制文件（可执行程序、动态库或 APK）',
+              EXEC_BUNDLED_FILE: '会执行模块自带的文件',
+              MODDIR_RUNTIME_WRITE: '运行时会往模块目录写文件',
+              NETWORK_FETCH: '会联网请求或下载内容',
+              SUSPICIOUS_DOMAIN: '脚本里出现外部域名',
+              RM_RF_MUTABLE: '会删除可变目录（例如临时目录）',
+              PRIVACY_EMAIL: '出现邮箱地址',
+              PROP_BOOT_SPOOF: '可能修改启动属性（root 模块常见做法）',
+              VERIFIED_BOOT_SPOOF: '可能调整验证启动状态',
+              MAGISK_POLICY_LIVE: '会调整 SELinux 策略',
+              SELINUX_POLICY_RELAX: '会放松 SELinux 策略',
+              SELINUX_TYPE_PERMISSIVE: '会把 SELinux 类型调成宽松模式',
+              // 覆盖度提示
+              AUDIT_COVERAGE_TRUNCATED: '有文件或嵌套容器超出读取上限，只检查了前面部分',
+              AUDIT_COVERAGE_METADATA: '部分条目的元数据没有读到',
+              STRUCT_ENCRYPTED: '压缩包里有加密内容，扫描器读不到',
+              STRUCT_RATIO: '单文件压缩比偏高',
+              STRUCT_ENTRY_COUNT: '压缩包条目数量偏多',
+              STRUCT_UNSUPPORTED_METHOD: '使用了不支持的解压方式，扫描器读不到',
+              STRUCT_UNREADABLE: '有条目解压失败，扫描器读不到',
+            };
+            const ruleZh = (id) => RULE_ZH[String(id || '')] || `规则 ${seal(id)}`;
+            const listZh = (xs, max) => {
+              const arr = [...new Set(xs.map((x) => seal(x)).filter(Boolean))];
+              return `${arr.slice(0, max).map(ruleZh).join('、')}${arr.length > max ? ` 等 ${arr.length} 项` : ''}`;
+            };
+            const uniqFromReports = (getter) => [...new Set(allReports.flatMap((r) => {
+              try { const v = getter(r); return Array.isArray(v) ? v : []; } catch { return []; }
+            }))];
+
+            // 源码仓库：Worker 只有确认「仓库公开存在 + 这次 zip 的 sha256 与该仓库 Release 资产或
+            // checksums.txt 对得上」才会写 repoVerified:true。它是正向来源信号，不是免检通行证 ——
+            // 下面结论与拦截判据仍以扫描/AI/台账为准，这里只把事实讲清楚。
+            const repoPends = pendings.filter((x) => x && x.data && typeof x.data.repoUrl === 'string' && x.data.repoUrl.trim());
+            const repoCheck = (p) => {
+              const d = p.data;
+              const vs = Array.isArray(d.versions) ? d.versions : [];
+              const tagged = p.versionCode != null
+                ? vs.find((v) => v && typeof v.repoTag === 'string' && v.repoTag.trim()
+                    && String(v.versionCode) === String(p.versionCode))
+                : vs.find((v) => v && typeof v.repoTag === 'string' && v.repoTag.trim());
+              return { url: d.repoUrl.trim(), license: typeof d.repoLicense === 'string' ? d.repoLicense.trim() : '',
+                repoVerified: d.repoVerified === true, tagged };
+            };
+            const repoLines = [];
+            if (!manifest.length && !pendings.length) {
+              repoLines.push('- 📦 **源码仓库**：本轮没有投稿元数据（例如手动触发），不展示源码核对结果');
+            } else if (!pendings.length) {
+              repoLines.push('- 📦 **源码仓库**：投稿元数据没读到，暂时无法展示源码核对结果，结论只依据包内容的扫描结果');
+            } else if (!repoPends.length) {
+              repoLines.push('- 📦 **源码仓库**：这次投稿没有填写公开源码仓库，结论只依据包内容的扫描结果');
+            } else {
+              for (const p of repoPends) {
+                const { url, license, repoVerified, tagged } = repoCheck(p);
+                const repoUrl = inert(seal(url));
+                const lic = license ? `，许可证 \`${inert(seal(license))}\`` : '';
+                if (repoVerified && tagged) {
+                  const digest = typeof tagged.repoDigest === 'string' && tagged.repoDigest.trim()
+                    ? `（文件摘要 \`${inert(seal(tagged.repoDigest.trim().slice(0, 23)))}…\`）` : '';
+                  repoLines.push(`- 📦 **源码仓库**：\`${repoUrl}\``);
+                  repoLines.push(`- ✅ **源码已核对**：本次上传的包与仓库发布 \`${inert(seal(tagged.repoTag.trim()))}\` 里的文件完全一致${lic}${digest}。说明它不是别人另外重打包的版本，来源可以追溯。`);
+                } else {
+                  repoLines.push(`- 📦 **源码仓库**：\`${repoUrl}\`（已填写，但本次提交没能和仓库的 Release 或 checksums.txt 对上，因此暂不标为“已核对”，仍按扫描结果判断）`);
+                }
+              }
+            }
+            const allHaveRepoUrl = pendings.length > 0 && pendings.every((x) => x && x.data && typeof x.data.repoUrl === 'string' && x.data.repoUrl.trim());
+            const repoVerified = allHaveRepoUrl && repoPends.every((p) => { const c = repoCheck(p); return c.repoVerified && c.tagged; });
+
+            // 汇总风险/覆盖/能力读数
+            const maliceMap = new Map();
+            for (const r of allReports) {
+              const m = r && r.malice;
+              if (m && m.malicious === true && Array.isArray(m.hits)) {
+                for (const h of m.hits) {
+                  if (!h) continue;
+                  if (h.source === 'ai') maliceMap.set('ai', 'AI 安全员判定存在恶意行为');
+                  else maliceMap.set(String(h.ruleId || 'unknown'), ruleZh(h.ruleId));
+                }
+              }
+            }
+            const reasonsText = String(process.env.REASONS || '');
+            const malicious = maliceMap.size > 0 || /命中恶意行为链/.test(reasonsText)
+              || allReports.some((r) => r && r.malice && r.malice.malicious === true);
+            if (malicious && maliceMap.size === 0) maliceMap.set('blocked', '命中上架拦截规则（详见技术读数）');
+            const maliceNames = [...maliceMap.values()];
+            const gapIds = uniqFromReports((r) => (r.annotation && r.annotation.coverageGaps) || []);
+            const capIds = uniqFromReports((r) => (r.annotation && r.annotation.capabilities) || []);
+            const revoked = uniqFromReports((r) => Array.isArray(r.revokedBundledRefs)
+              ? r.revokedBundledRefs.map((x) => x && x.resolvedEntry).filter(Boolean) : []);
+            const total = { high: 0, medium: 0, low: 0, info: 0 };
+            for (const r of allReports) {
+              const c = (r && r.counts) || {};
+              for (const k of Object.keys(total)) if (typeof c[k] === 'number') total[k] += c[k];
+            }
+            const totalFindings = total.high + total.medium + total.low + total.info;
+
+            const firstMeta = (allReports[0] && allReports[0].meta) || {};
+            const metaText = (v, n) => inert(seal(v).slice(0, n || 200));
+            const plainMeta = [];
+            if (firstMeta.name) plainMeta.push(`名称：**${metaText(firstMeta.name)}**`);
+            if (firstMeta.version) plainMeta.push(`版本：\`${metaText(firstMeta.version)}\``);
+            if (firstMeta.author) plainMeta.push(`作者：${metaText(firstMeta.author)}`);
+            if (firstMeta.description) plainMeta.push(`简介：${metaText(firstMeta.description, 140)}`);
+
+            const disReason = capOne(process.env.DISPOSITION_REASON);
+            const aiPlain = inert(aiNoteCap.text).replace(/^AI\s*安全员[：:]?\s*/, '');
+            const plain = [];
+            plain.push('### 一句话结论');
+            plain.push('');
+            if (TRIAGE === 'success' && process.env.ACTION === 'auto-approve' && process.env.DISPOSITION === 'clear') {
+              plain.push('✅ **审核通过，PR 会自动合并进官方模块索引。**');
+              plain.push('');
+              plain.push(`机器检查了包里的文件，没有发现会被拦下上架的危险行为${repoVerified ? '；这个模块还填了公开源码仓库，本次上传的包能和仓库发布的文件对上，来源可以追溯' : ''}。`);
+            } else if (TRIAGE === 'success' && process.env.ACTION === 'auto-approve' && process.env.DISPOSITION === 'hit') {
+              plain.push('⛔ **未通过，PR 不会合并。**');
+              plain.push('');
+              plain.push('模块本身过了机器扫描，但**处置台账命中了下架或黑名单记录**（曾出过问题的模块/作者会被记在这里）。');
+            } else if (TRIAGE === 'success' && process.env.ACTION === 'auto-approve') {
+              plain.push('🛑 **暂时没有结论，PR 不会合并。**');
+              plain.push('');
+              plain.push('机器扫描这一步通过了，但处置台账（下架/黑名单核对）没有跑完或读不懂，所以不能自动放行。');
+            } else if (TRIAGE === 'success') {
+              plain.push('❌ **未通过，PR 不会合并。**');
+              plain.push('');
+              const why = malicious
+                ? `命中了“上架拦截名单”${maliceNames.length ? `：${maliceNames.join('、')}` : ''}`
+                : /首次收录|变更类型/.test(reasonsText)
+                  ? '扫描器没法确认这是首次投稿还是版本更新'
+                  : `没有满足自动上架条件${reasonsCap.text ? `：${inert(reasonsCap.text)}` : ''}`;
+              plain.push(`原因：**${why}**。`);
+            } else if (TRIAGE === 'failure') {
+              plain.push('🛠️ **审核机器自己出故障了，不是你的模块有问题。**');
+              plain.push('');
+              plain.push('审核脚本这一步没有正常跑完，PR 不会被自动关闭，也不会被当成拒稿；维护者修好后重跑即可。');
+            } else {
+              plain.push('⚠️ **本轮审核没有跑完，没有结论。**');
+              plain.push('');
+              plain.push('审核流程在出结论前就中止了，这不代表通过也不代表拒绝；PR 不会被自动合并，需要维护者看日志。');
+            }
+            plain.push('');
+            plain.push('### 这个模块');
+            plain.push('');
+            plain.push(`- 包文件：${pkgs.length ? pkgs.map((p) => `\`${inert(seal(p))}\``).join('、') : '（没有找到报告文件）'}`);
+            if (plainMeta.length) plain.push(`- ${plainMeta.join('　｜　')}`);
+            else if (idsCap.text) plain.push(`- 模块 id：\`${inert(idsCap.text)}\``);
+            plain.push('');
+            plain.push(repoLines.join('\n'));
+            plain.push('');
+            plain.push('### 机器查了什么');
+            plain.push('');
+            plain.push(malicious
+              ? `- ❌ **危险行为拦截名单**：命中${maliceNames.length ? `（${maliceNames.join('、')}）` : ''}`
+              : '- ✅ **危险行为拦截名单**：没有命中（这是决定能不能上架的主要一项）');
+            if (gapIds.length) {
+              plain.push(`- ⚠️ **文件读取完整度**：有 ${gapIds.length} 类内容没完全读到（${listZh(gapIds, 6)}）；读不到不等于恶意，按规则只在下方报告里标注，不影响上架`);
+            } else {
+              plain.push('- ✅ **文件读取完整度**：包里的文件都读到了并检查过');
+            }
+            if (totalFindings > 0) {
+              plain.push(`- 📊 **静态扫描提示**：共 ${totalFindings} 条（高 ${total.high} / 中 ${total.medium} / 低 ${total.low} / 信息 ${total.info}）。这些只是“模块会做什么”的标注（比如会联网、含二进制文件），**不等于恶意**，真正拦上架的是上面的拦截名单`);
+            } else if (allReports.length) {
+              plain.push('- 📊 **静态扫描提示**：没有扫出任何提示条目');
+            }
+            if (capIds.length) plain.push(`- 🏷️ **扫出的功能/能力标签**：${listZh(capIds, 8)}`);
+            if (revoked.length) {
+              plain.push(`- 📄 **包内被调用的文件**：扫描器读过 ${revoked.slice(0, 8).map((x) => `\`${inert(seal(x))}\``).join('、')}${revoked.length > 8 ? ` 等 ${revoked.length} 个` : ''}，内容里没有命中危险规则`);
+            }
+            plain.push(`- 🤖 **AI 安全员**：${aiPlain}${moreNote(aiNoteCap.hidden, '字')}`);
+            if (TRIAGE === 'success' && process.env.ACTION !== 'auto-approve') {
+              plain.push('');
+              plain.push('### 接下来怎么办');
+              plain.push('');
+              plain.push('- 按上面的原因修改模块（例如去掉危险行为、改用标准方式重新打包），然后**重新投稿**即可。');
+              plain.push('- 这条 PR 会被自动关闭，不需要在这里等回复；新投稿会开一条新的 PR。');
+            } else if (TRIAGE === 'success' && process.env.ACTION === 'auto-approve' && process.env.DISPOSITION === 'hit') {
+              plain.push('');
+              plain.push('### 台账记录');
+              plain.push('');
+              plain.push(`- 台账说：${inert(disReason.text)}${moreNote(disReason.hidden, '字')}`);
+            }
+
+            let intro = '## 模块投稿安全审核\n\n' + plain.join('\n') + '\n\n';
+            let tech = '';
+            if (TRIAGE === 'success') {
+              tech += verdict(String(process.env.RISK).toUpperCase(),
+                '（取本 PR 全部报告里最严的一份）', ctLabel(process.env.CHANGE_TYPE));
+              // 契约 §2.2（Q14）：判据跑成了、结论是 block 就是**终局**，不是「等人来签」。
+              // 换轴前这里写着「本站没有人可以签它进来 —— 要翻案请在本 PR 里说明并附证据」，
+              // 而 request-review 这个去处已经整个删除（§1.1）：写「等人工」是把一个不存在的
+              // 去处指给投稿者看，他照着做只会一直等。所以文案改成「拒因 + 修好后可重新投稿」，
+              // 并且这一步之后 PR 会被自动关（见「拒稿收口」那一步）。
+              if (process.env.ACTION !== 'auto-approve') {
+                tech += '\n⛔ 未命中放行判据，本 PR 不会合入。拒因见上面「依据」那一行（逐条列出）。\n'
+                  + '改好之后可以**重新投稿**：这一条 PR 会被自动关闭，新投稿开一条新的即可，不需要在这里等谁回复。\n';
+              } else if (process.env.DISPOSITION === 'clear') {
+                tech += `\n✅ 未命中上架拦截名单，且每份投稿都是首次收录，已自动合入索引。\n`;
+              } else if (process.env.DISPOSITION === 'hit') {
+                // 「命中」不改退出码（disposition-check.mjs:132-135 那条设计：红会把报告与标签一起带走），
+                // 所以这一发的 audit 作业是绿的、分流写的确实是 auto-approve，红的是 approve（audit.yml 的
+                // DISPOSITION = hit 那一格）。不写这一支，评论就会对着一条被台账拦下的投稿念「已自动合入」。
+                tech += `\n⛔ 分流给出的是 auto-approve，但**处置台账命中**（下架或黑名单）：本 PR 不会合入。\n`
+                  + `- 台账说：${inert(disReason.text)}${moreNote(disReason.hidden, '字')}\n`;
+              } else {
+                // 既不是 clear 也不是 hit = 台账那一格没给出结论（读不懂时它 exit 3，output 就是空的）。
+                tech += `\n🛑 分流给出的是 auto-approve，但处置台账那一格**没有结论**（这一步没跑完或台账读不懂）：这里不声称已合入 —— 合不合由 approve 判，不由这句判。\n`;
+              }
+            } else if (TRIAGE === 'failure') {
+              // 分流跑了但判不动、自己红的 —— 处置与标签是 #48 写死的字面量，等级**故意**是空的。
+              tech += verdict('（本轮没有等级：分流自己没过检）',
+                ' —— 这一格空着是判据，不是漏填', ctLabel(process.env.CHANGE_TYPE));
+              // 契约 §2.2.1：这一格是**我们的**故障（audit-broken），不是投稿者的结论 ——
+              // 所以 PR 不会被自动关，投稿者也不用「修好重投」。这两句话必须写清，
+              // 否则他收到的信号是「我被拒了」，而他其实什么都没做错。
+              tech += '\n🛑 上面那个处置是**故障安全方向**（不放行），不是对这一个模块量出来的结论。风险等级填任何一档都是替一个没量过的等级说话；这条通道自己坏了，需要维护者看这条 run。\n';
+              tech += '这条 PR **不会被自动关闭**：修好 CI 之后重跑审核即可，你不需要重新投稿。\n';
+            } else {
+              tech += `- 本轮**没有判据**：分流决策这一步没有运行${brokenStep ? `（先红的是「${brokenStep[0]}」）` : ''}。\n`
+                + '- 因此这一条评论里没有任何风险等级、处置或标签结论 —— 不是「低风险」，也不是「不通过」，是没量。\n';
+              tech += '\n🛑 审核通道在出结论之前中止了。这不说明你的模块有没有风险，只说明我们这一侧没跑完；请维护者看这条 run 的日志。这条 PR 不会被自动合入。\n';
+            }
+            intro += `<details><summary>技术读数（给维护者 / 想深挖的人）</summary>\n\n${tech}\n</details>\n`;
+
+            let body;
+            if (!pkgs.length) {
+              body = `${intro}\n⚠️ audit-out 里没有任何 .audit.md 与 ai-*.json：本轮没有可贴出的报告。\n`;
+            } else {
+              const lead = `\n### 逐包呈现（${pkgs.length} 包：每包一块静态报告 + 一块 AI 安全员产物）\n\n`;
+              const fitted = [];
+              let used = intro.length + lead.length;
+              const hidden = [];
+              for (const p of pkgs) {
+                const text = `${mdBlock(p)}${aiBlock(p)}\n`;
+                // 装不下就整块撤下并点名：半截的 <details> 会把后面的渲染一起带歪，
+                // 而静默变短等于让人以为「静态与 AI 对这一包没话说」。
+                if (used + text.length <= BODY_MAX - RESERVE) { fitted.push(text); used += text.length; } else hidden.push(p);
+              }
+              body = intro + lead + fitted.join('');
+              if (hidden.length) {
+                body += `\n⚠️ 评论总长上限 ${BODY_MAX} 字符（GitHub 是 65536）已满：未贴出的投稿 ${hidden.join('、')}`
+                  + ' —— 整块撤下而不是切一半，完整报告见 workflow artifact：module-audit-report。\n';
+                body = body.slice(0, BODY_MAX); // 点名那一句自己也受总上限管（包名极多时的兜底）
+              }
+            }
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
+
+      # ---------------------------------------------------------------
+      # 6. 打标签
+      # ---------------------------------------------------------------
+      # 与上面那一步同一条理由：addLabels 用的也是 PR/issue 编号，dispatch 上没有对象。
+      - name: 打标签
+        if: github.event_name == 'pull_request' && !cancelled() && steps.locate.outputs.found == 'true'
+        uses: actions/github-script@v7
+        env:
+          LABEL: ${{ steps.triage.outputs.label }}
+        with:
+          script: |
+            // LABEL 为空只有一种意思：分流决策整步没运行（跑了但判不动的那一发写的是 audit-broken）。
+            // 这时候**一个标签都不许打**：拿空串去 addLabels 不是留白，是 API 报错，
+            // 而那个报错会把「我们这条通道自己坏了」伪装成「打标签这一步挂了」。
+            // 「需要有人看」这件事已经由评论里那句「先红的是哪一步」承担了，不在这里发明第二个信号。
+            const label = String(process.env.LABEL || '').trim();
+            if (!label) {
+              console.log('分流决策没有产出标签（整步未运行）：本轮不打标签，也不建标签');
+              return;
+            }
+            // 契约 §2.2.1：两个标签各自只说自己的事，**不再追加 blocked-auto-merge**
+            // （那枚标签的名字在暗示「有个人会来解」，而新模型里没有这个去处）。
+            //   auto-rejected = 判据跑成了、结论是不上架（投稿者的问题）
+            //   audit-broken  = 判据自己跑不成（我们的问题，PR 保持 open）
+            const add = [label];
+            // 标签可能尚未在仓库中创建，缺失时先建后打
+            for (const l of add) {
+              try {
+                await github.rest.issues.getLabel({ owner: context.repo.owner, repo: context.repo.repo, name: l });
+              } catch {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  name: l, color: l === 'auto-approved' ? '0e8a16' : 'd93f0b',
+                  // 这几句是**打在 PR 上的说法**，必须与分流那一步真实的判据同一句话：
+                  // 换轴之后拿到 auto-approved 的原因是「名单里没有它」，不是「等级低」——
+                  // 写成「低风险且首次收录」就是假陈述（正当功能的 high 也在这格里）。
+                  // 而两个红标签必须说清「谁的问题」（契约 §2.2.1），否则投稿者无从判断该改什么。
+                  description: l === 'auto-approved'
+                    ? '未命中上架拦截名单，由一次可复验的机器运行判定自动放行'
+                    : (l === 'audit-broken'
+                      ? '审核通道自己坏了（不是这次投稿的结论）：修好 CI 后重跑'
+                      : '机器判定不上架：拒因见 PR 评论，修好后可重新投稿'),
+                });
+              }
+            }
+            await github.rest.issues.addLabels({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: add,
+            });
+
+      # ---------------------------------------------------------------
+      # 拒稿收口（契约 §2.2 / Q14）：判据跑成了、结论是 block ⇒ **自动关 PR**。
+      #
+      # 为什么必须关：换轴之后 `request-review` 整个删除，block 就是终局 ——
+      # 没有任何人能把这个 PR 签进来。留着它 open 的唯一效果是让投稿者对着一条
+      # 永远不会变绿的红叉等下去，而那是一个不存在的去处。
+      #
+      # 为什么只挂在 `auto-rejected` 上（不挂 audit-broken）：
+      #   auto-rejected = 判据跑成了、结论是不上架（投稿者的问题，改好可重投）
+      #   audit-broken  = 判据自己跑不成（我们的问题，PR 保持 open，修好 CI 重跑即可）
+      # 拿自家故障去关别人的 PR，就是本仓库那条「把我们的故障说成投稿者的风险」。
+      #
+      # 为什么用 `!cancelled()` 而不是 `always()`：
+      #   `always()` 在**取消**时也会跑，而取消（新的 push 触发 concurrency 取消）意味着
+      #   「这一发的结果不作数」—— 那时候去关 PR 等于用一发被丢弃的结论关掉别人的投稿。
+      #   `!cancelled()` 才是「前面红了也要跑，但被取消就不跑」。
+      # 为什么放在这里而不是 approve 之后：approve 会因 action != auto-approve 而红，
+      #   放在它后面就永远被跳过 —— 那正是契约 §2.2 点名要避免的位置。
+      # ---------------------------------------------------------------
+      - name: 拒稿收口（自动关闭被判不上的投稿 PR）
+        if: github.event_name == 'pull_request' && !cancelled() && steps.locate.outputs.found == 'true'
+        uses: actions/github-script@v7
+        env:
+          LABEL: ${{ steps.triage.outputs.label }}
+          TRIAGE_CONCLUSION: ${{ steps.triage.conclusion }}
+          ACTION: ${{ steps.triage.outputs.action }}
+        with:
+          script: |
+            // 三重条件，缺一个都不许关：
+            //   ① 分流决策跑成了（TRIAGE_CONCLUSION === 'success'）—— 红那一发没有结论；
+            //   ② 标签是 auto-rejected —— 那是「判据跑成了、结论是不上架」的唯一记号
+            //      （audit-broken 走另一个标签，PR 要留着）；
+            //   ③ action 是 block —— 与 ② 互相印证：两个 output 由同一段脚本写，
+            //      对不上说明有人只改了一半，那时候关 PR 是在赌哪一个才是真的。
+            const label = String(process.env.LABEL || '').trim();
+            const triage = String(process.env.TRIAGE_CONCLUSION || '');
+            const action = String(process.env.ACTION || '').trim();
+            if (triage !== 'success') {
+              console.log(`分流决策没有结论（conclusion=${triage || '<空>'}）：不关 PR —— 那一发没有可依据的判决`);
+              return;
+            }
+            if (label !== 'auto-rejected') {
+              console.log(`标签是 ${JSON.stringify(label)}，不是 auto-rejected：不关 PR`);
+              return;
+            }
+            if (action !== 'block') {
+              console.log(`action 是 ${JSON.stringify(action)}，与标签 auto-rejected 对不上：不关 PR（只改了一半，先修接线）`);
+              return;
+            }
+            const pr = context.payload.pull_request;
+            if (!pr) {
+              console.log('不是 pull_request 事件：不关');
+              return;
+            }
+            // 只关 open 的：重跑一条已经关掉的 PR 不该再发一次 close 请求
+            // （GitHub 对已关的 PR 发 close 是 422，会把一条本该绿的收口步打成红）。
+            if (pr.state !== 'open') {
+              console.log(`PR #${pr.number} 当前状态是 ${pr.state}：不再关`);
+              return;
+            }
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              state: 'closed',
+            });
+            console.log(`已自动关闭 PR #${pr.number}（命中上架拦截名单 / 分不清首投更新）：拒因见 PR 评论，修好后可重新投稿`);
+
+  # -------------------------------------------------------------------
+  # 判定器自己先过检：跑仓库单测。
+  #
+  # 为什么挂在这儿而不是只当个信息位：本轮抓到的每一个洞（scan.mjs 的 CLI 入口在 Linux 上
+  # 静默不执行、`steps.build` 指向一个没声明的 id、tree 删除项缺 mode、`[skip ci]` 放错位置）
+  # 全都是「测试全绿但线上是死的」，而反过来 —— 测试从来没在 CI 里跑过 —— 意味着这些洞连
+  # 绿灯都没有过，是纯本地的安慰。判定投稿能不能进 main 的那套代码自己没过检，就不该由它
+  # 来批准任何投稿。
+  #
+  # 于是 approve `needs: selftest` 且 `if: always()`：selftest 不 success 时 approve **自己判红**。
+  # 不能靠 needs 把它 skip —— canary PR #24 实测：selftest 红、approve 被 skip，而 GitHub 报
+  # `mergeable: MERGEABLE` + `mergeStateStatus: UNSTABLE`，`gh pr merge` 就把那条打坏了测试的 PR
+  # 合进了 main。**「required check 从没上报过」（Expected，会 BLOCKED）与「上报了但 skipped」
+  # （按满足处理）不是一回事**，后者能让整条保护形同虚设。
+  # 接受的语义：**任意一条单测失败都会挡住合并**，包括与本次改动无关的失败。取舍理由是本仓库的
+  # 测试只用 node 内置模块、不联网、自建临时 git 仓库；真出现 flaky 应该修测试，而不是把这道闸
+  # 拆掉 —— 拆的诱惑很大，因为每次红的都是别人的投稿。
+  # -------------------------------------------------------------------
+  selftest:
+    name: selftest
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # 与 audit 作业同一个大版本：这里跑的就是 audit 作业将要执行的那些脚本。
+          node-version: '20'
+      - name: 跑仓库单测（test/ 下的 *.test.mjs）
+        shell: bash
+        run: node --test
+      # 单测锁的是「校验器规则」；下面两步是拿仓库里那份真实 json 跑一遍 + 跑内置负例自测。
+      # 分开写是为了让红的时候一眼看出是数据坏了（改 json 的人自己就能修）还是规则退化了。
+      - name: 校验 json/proxies.json（App 下载代理的数据契约）
+        shell: bash
+        run: node scripts/validate-proxies.mjs
+      - name: 代理列表校验器自测（内置负例必须仍被挡住）
+        shell: bash
+        run: node scripts/validate-proxies.mjs --selftest
+      # 专栏数据同样要过：columns.json 里的 source / filePath / checkId 会被 App 下发到用户设备上
+      # 真的执行，写错格式在校验时看不见、到设备上才炸。下面两步同样是「真实数据 + 规则自测」。
+      - name: 校验 json/columns.json（App 专栏步骤的数据契约）
+        shell: bash
+        run: node scripts/validate-columns.mjs
+      - name: 专栏数据校验器自测（内置负例必须仍被挡住）
+        shell: bash
+        run: node scripts/validate-columns.mjs --selftest
+      - name: 校验 json/chunqiu-answers.json（春秋检测器答疑的数据契约）
+        shell: bash
+        run: node scripts/validate-answers.mjs
+
+  # -------------------------------------------------------------------
+  # 批准闸：把「扫完了」和「可以合并」拆成两个 check。
+  #
+  # 为什么必须拆：audit job 绿只说明扫描跑通了，不代表结论是放行。required status
+  # check 若直接钉在 audit 上，那么「命中名单、不上架」的 PR 同样能满足 required
+  # check —— 分支保护就形同虚设。所以保护要要求的是 approve 这一条，而它只在
+  # action == auto-approve 时成功。
+  #
+  # 这个 job 的 name 是三处约定唯一的连接点：本文件、contrib/audit 模板、
+  # scripts/publish-from-main.mjs 里的 APPROVE_CHECK_NAME。改 job 名等于把闸门拆掉，
+  # 而 test/publish-from-main.test.mjs 钉住了这条字符串。
+  # -------------------------------------------------------------------
+  approve:
+    name: approve
+    # `if: always()` 不是保险丝式写法，是被一条实测打脸后加的：canary PR #24 里 selftest 红，
+    # approve 因为 needs 没满足而被 **skip**，结果 GitHub 报 `mergeStateStatus: UNSTABLE` +
+    # `mergeable: MERGEABLE`，`gh pr merge` 直接把它合进了 main ——
+    # **「required check 没跑过」和「required check 被 skip」不是一回事**：前者是 Expected 会
+    # BLOCKED（本文上面修 paths 过滤那次就是撞在这上面），后者按满足处理。所以「上游红了就
+    # 让 approve 不跑」等于把闸门拆了还自以为关着。
+    #
+    # 现在 approve 永远跑，并且第一步先把「上游有没有全部成功」当成自己的判据：任何一环不是
+    # success（红、跳过、取消）都直接 exit 1，让 required check 明确变红。
+    needs: [audit, selftest]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: 上游没过检就没有批准资格（fail closed）
+        shell: bash
+        env:
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          SELFTEST_RESULT: ${{ needs.selftest.result }}
+        run: |
+          set -euo pipefail
+          if [ "${AUDIT_RESULT:-}" != "success" ] || [ "${SELFTEST_RESULT:-}" != "success" ]; then
+            echo "::error::拒绝批准：audit=${AUDIT_RESULT:-<空>} selftest=${SELFTEST_RESULT:-<空>}，两者都必须是 success。"
+            echo "::error::判定器自己没过检（或扫描本身没跑成）时，这条链没有任何批准结论 —— 这里必须是红，"
+            echo "  不能是「跳过」。跳过在 GitHub 眼里等于满足 required check。"
+            exit 1
+          fi
+          echo "上游都过了：audit=success selftest=success，继续按内容与推导判定。"
+
+      - name: 只批准「未命中拦截名单的首次收录」或「可复算的索引重建」或「盖上机器章的台账改动」
+        shell: bash
+        env:
+          FOUND: ${{ needs.audit.outputs.found }}
+          INDEX_PR: ${{ needs.audit.outputs.index_pr }}
+          DERIVED: ${{ needs.audit.outputs.index_derived }}
+          LEDGER_PR: ${{ needs.audit.outputs.ledger_pr }}
+          LEDGER_SEALED: ${{ needs.audit.outputs.ledger_sealed }}
+          LEDGER_ACTOR_OK: ${{ needs.audit.outputs.ledger_actor_ok }}
+          ACTION: ${{ needs.audit.outputs.action }}
+          LABEL: ${{ needs.audit.outputs.label }}
+          RISK: ${{ needs.audit.outputs.risk }}
+          CHANGE_TYPE: ${{ needs.audit.outputs.change_type }}
+          MODULE_ID: ${{ needs.audit.outputs.module_id }}
+          REASONS: ${{ needs.audit.outputs.reasons }}
+          DISPOSITION: ${{ needs.audit.outputs.disposition }}
+          DISPOSITION_REASON: ${{ needs.audit.outputs.disposition_reason }}
+        run: |
+          set -euo pipefail
+          # 台账命中排在所有分支之前：它是「已经判过、结论是不要这条」，
+          # 不该因为后面某条分支更宽松就被放过去（索引 PR 也在此列 —— 一条混合了
+          # 新投稿的索引 PR 如果命中黑名单，同样必须红）。
+          if [ "${DISPOSITION:-}" = "hit" ]; then
+            echo "::error::拒绝批准：这条投稿命中处置台账（已下架的内容或已拉黑的主体）。"
+            echo "::error::依据：${DISPOSITION_REASON:-（无）}"
+            echo "::error::要复核或申诉，去仓库里查 json/dispositions.json 对应那一条的 by / at / verify —— by 钉的是下这条处置的那一次运行，verify 是复验命令。"
+            exit 1
+          fi
+          # 索引重建 PR 单独判，且必须排在「没有投稿内容」之前：
+          # 它的 found 天然不是 true，若先走那条分支就等于「只改索引的 PR 一律放行」，
+          # 整条审核链被一次手抄 json/modules.json 绕过。
+          if [ "${INDEX_PR:-}" = "true" ]; then
+            if [ "${DERIVED:-}" = "true" ]; then
+              echo "批准：索引重建 PR，内容与「base 索引 + 被消费的已批准条目 + head 上的处置台账」的推导逐字段一致。"
+              exit 0
+            fi
+            {
+              echo "::error::未获批准：这是索引重建 PR，但索引与 base 的推导结果不一致，或被消费的条目拿不到批准证据。"
+              echo "::error::索引只能由 build-index.mjs 从 pending 推导，不接受手改；要下架请走 revoke 流程。"
+            } >&2
+            exit 1
+          fi
+          # 动了台账的 PR 排在这里，且**必须排在下面那句「没有投稿内容 ⇒ 无批准事项」之前**。
+          # 理由不是推演，是 #53 那条 canary 在线上的读数：那次 kind 判了 index_pr=false，
+          # 于是这一步走到「无批准事项」exit 0，PR 上挂着**一枚绿勾 + 一份被改写的黑名单**。
+          # 自动合并确实被挡住了，但「绿勾」这个东西人是会点的 —— 光挡住机器不够，得让它红。
+          # 证据由 derive 那一步核（每条新增/改动的处置带本 PR 上的机器章，且本次运行给出复核成立的
+          # 结论）；这里只读它导出的那一个布尔，不在这里再判一遍。
+          if [ "${LEDGER_PR:-}" = "true" ]; then
+            # 准入排在内容前面：机器章核的是「这条处置被复核过」，核不出「谁有资格提这条 PR」。
+            # 顺序也要紧 —— actor 不命中时该念的是「谁在提」，念成「章齐不齐」会让人以为是内容问题。
+            if [ "${LEDGER_ACTOR_OK:-}" != "true" ]; then
+              {
+                echo "::error::未获批准：这条 PR 动了处置台账，但提交人不在白名单里。"
+                echo "::error::台账上的每一条都是一次下架决定，只许由白名单账号提；人工下架请走维护者账号。"
+                echo "::error::白名单 = vars.SUBMISSION_PR_ACTORS（默认 sukisu-module-submissions[bot]）"
+                echo "::error::  ∪ vars.LEDGER_PR_ACTORS（维护者白名单，可空）∪ 仓库 owner。"
+                echo "::error::依据见 audit 作业「台账 PR 的提交人准入（与投稿 PR 同等）」那一步的输出。"
+              } >&2
+              exit 1
+            fi
+            if [ "${LEDGER_SEALED:-}" = "true" ]; then
+              echo "批准：这次处置台账改动的每一条都有钉在本 PR 某一枚提交上的机器章，且那一枚提交上的复核结论成立。"
+              echo "（合并由 merge-index 走 ledger 那一支：它还会按此刻的 main 重推导一遍，并在合完立刻 purge CDN。）"
+              exit 0
+            fi
+            {
+              echo "::error::未获批准：这条 PR 动了 json/dispositions.json，而处置的机器章不成立。"
+              echo "::error::要求是：每条新增/改动的处置的 by 写成 ci:audit@<本 PR 上某一枚 commit 的 sha>，"
+              echo "  那一枚 commit 上这条处置的实体已经以 ci:audit@pending 的形状等着盖章、实体与 head 上的逐字节相同，"
+              echo "  并且本次运行的复核结论（逐字定位到归档包 + AI 复核）对那一枚 commit 判「成立」。"
+              echo "::error::本站没有人工签这一格：没有人可以用身份补上它 —— 见仓库根 GOVERNANCE.md 与 derive 那一步的输出。"
+              echo "::error::为什么不能只靠「推导结果对得上」：重算是拿公开仓库里同一份 build-index.mjs 就能自己做出来的，"
+              echo "  一致只能证明内容自洽，证明不了有人或有一次运行看过这条处置（2026-10-17 本地复现打出的四格全是这个形状）。"
+            } >&2
+            exit 1
+          fi
+          # 没有待审投稿内容 = 没有批准事项。删除 pending、改脚本/文档这类 PR 必须能正常走，
+          # 否则 required check 会把所有维护类 PR 一起卡死（而它们的 check 永远不会发生）。
+          if [ "${FOUND:-}" != "true" ]; then
+            echo "本 PR 里没有待审投稿内容（found=${FOUND:-<空>}），无批准事项 —— 不代表其中任何投稿获准。"
+            exit 0
+          fi
+          if [ "${ACTION:-}" = "auto-approve" ] && [ "${LABEL:-}" = "auto-approved" ]; then
+            echo "批准：${MODULE_ID:-?} risk=${RISK:-?} changeType=${CHANGE_TYPE:-?}"
+            echo "依据：${REASONS:-（无）}"
+            exit 0
+          fi
+          {
+            echo "::error::未获批准：action=${ACTION:-<空>} label=${LABEL:-<空>} risk=${RISK:-<空>} changeType=${CHANGE_TYPE:-<空>}"
+            echo "::error::依据：${REASONS:-（无）}"
+            echo "::error::本 PR 不满足自动放行条件：本站只有机器审核，没有人签可以补这一格（见仓库根 GOVERNANCE.md）。"
+          } >&2
+          exit 1
+
+  # -------------------------------------------------------------------
+  # 只做一件事：把已获批准的 PR 合进 main。索引不在这里生成。
+  #
+  # 为什么不在这里往 main 推索引提交，也不改成「先往 PR 分支写索引、再合并 PR」：
+  #   * 后者那次索引提交落在 pending/** 上，会触发 synchronize 把审核再跑一遍，
+  #     而新 head sha 的 required check 还没出结果时 `gh pr merge` 本身就过不去 ——
+  #     两个坑互锁，我在实现上一版方案时撞死在这里；
+  #   * 前者意味着 main 上永远不能开「require a pull request / restrict pushes」，
+  #     于是任何人都能用一次 push 绕过整条审核链。
+  #
+  # 拆成两段之后的不变式很干净：**main 的唯一入口是「合并一个 approve 成功的 PR」，
+  # 索引是 main 内容的函数**（重建见 .github/workflows/index.yml）。
+  #
+  # 代价是章不能再由 publish 现场盖：合并进 main 的 pending JSON 上没有审核结论，
+  # 所以下游必须回头取证据。index.yml 走的是「查那次 approve check 的结论」，
+  # 不读标签（有 triage 权限就能加）、不读评论（投稿者和模型都能影响它）、
+  # 也不假设分支保护肯定已经配好（配置能被别人关掉，而结论改不了）。
+  # -------------------------------------------------------------------
+  publish:
+    name: Merge Approved PR
+    needs: [audit, approve]
+    # 两个条件都要：approve 在「没有待审投稿内容」时也成功（那是给维护类 PR 让路的），
+    # 而合并只应该在「确有投稿且获自动放行」时发生。少写 found 这一半，
+    # 就等于任何改了 pending/** 的 PR 都能被机器人自动合进 main。
+    if: needs.audit.outputs.found == 'true' && needs.audit.outputs.action == 'auto-approve'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # 合并与「把结果贴回 PR」都要写 PR；job 级 permissions 会整体覆盖顶层，
+      # 少这一行 gh pr merge 与 createComment 都会 403。
+      pull-requests: write
+      # 合并成功之后那一步要用 gh workflow run 显式 dispatch index.yml，而 workflow_dispatch 属 actions 权限。
+      # ⚠️ 只往文件顶层的 permissions 里补是**不管用**的：**job 级 permissions 会整体覆盖顶层**，
+      #    这个作业写了 job 级那一份，顶层补 actions: write 也到不了它手上 —— 少这一行 gh workflow run 直接 403。
+      actions: write
+    steps:
+      - name: 合并
+        id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MODULE_ID: ${{ needs.audit.outputs.module_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PR_NUMBER:-}" ]; then
+            echo "::error::这次运行不是来自 PR（workflow_dispatch 只能重跑扫描，合并要人工确认）。"
+            exit 1
+          fi
+          # squash：投稿的 pending 条目与它的审核记录合成 main 上的一个提交，
+          # 之后 index 从这一个提交回溯到同一个 PR —— 追溯链不留「分支上还有谁的改动」这种悬念。
+          # 合并失败最常见的原因是保护/规则不允许 Actions 这个 actor 合并，报错直接抛出来，
+          # 不要静默：模块没进索引时必须看得见。
+          gh pr merge "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --squash
+
+          # 取合并产生的那个提交：下一步要把它当 sha 交给 index.yml（那份 workflow 用它认定「本次提交带进 main 的 pending」）。
+          # 合并返回与 ref 可读之间有传播窗口，所以有界重试；取不到不让本步红 —— 下一步会不带 sha 兜底 dispatch
+          #（那时 index.yml 取 main 的当前 head，通常就是同一个合并提交）。
+          MERGE_SHA=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            MERGE_SHA=$(gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json mergeCommit --jq '.mergeCommit.oid // empty' 2>/dev/null || true)
+            if [ -n "$MERGE_SHA" ]; then break; fi
+            sleep 3
+          done
+          echo "merge_sha=${MERGE_SHA}" >> "$GITHUB_OUTPUT"
+          if [ -z "$MERGE_SHA" ]; then
+            echo "::warning::合并成功但 30 秒内没读回 merge commit；索引重建将不带 sha dispatch（取 main 的当前 head）。"
+          fi
+          # 旧的这句文案是错的（「索引由 push 触发的 Rebuild Index From Main 生成」），改对了再留着 ——
+          # 错的说法会让下一个人照样去等一个永远不会来的 push 触发：
+          # **用仓库 GITHUB_TOKEN 干的事不会触发新的 workflow run**（GitHub 刻意切断这条链），
+          # 所以这次合并推出来的提交对 index.yml 的 push 触发是死的；真正接上链的是下一步的显式 dispatch。
+          echo "已 squash 合并 #${PR_NUMBER}（${MODULE_ID:-?}），合并提交 ${MERGE_SHA:0:8}"
+
+      - name: 确保索引重建被触发（显式 dispatch index.yml）
+        # 为什么必须显式 dispatch，而不是等 push / workflow_run 自动接上：
+        #   · 用仓库 GITHUB_TOKEN 干的事不会创建新的 workflow run —— gh pr merge --squash 推出来的
+        #     那个提交对 index.yml 的 push 触发是死的（实测：投稿 PR #4 合并后只有 pages 构建在跑，
+        #     Rebuild Index From Main 一次都没启动）。官方文档明列了两个例外：workflow_dispatch 与
+        #     repository_dispatch —— 用 GITHUB_TOKEN 调它们**会**正常创建 workflow run。
+        #     所以这里用 gh workflow run：这是这条链上唯一不依赖「那次审核 run 绿不绿」的触发方式。
+        #   · 现有的自动路径挂在 index.yml 的 workflow_run（types: [completed]）上，而它读的是
+        #     整条审核 run 的结论：publish 之后的任何一个非关键步骤报错、或这次 run 被取消，结论就
+        #     不是 success，index.yml 会被它自己的 if 跳过 —— 索引从此不会自动重建，也没有补偿。
+        #   · 失败不判红：合并已经成功、模块已经在 main 上了，这一步失手只是「索引晚一点重建」，
+        #     用 ::warning:: 把人工兜底的命令打出来就够。判红反而有害：红 run 会让上面那条
+        #     workflow_run 路径也走不通 —— 那正是本步要修的形状。
+        #   ⚠️ 这一步需要 actions: write，而 job 级 permissions 整体覆盖顶层，所以补在本作业那一份里（见上）。
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ steps.merge.outputs.merge_sha }}
+          AUDIT_RUN_ID: ${{ github.run_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -uo pipefail
+          ARGS=(--repo "${GITHUB_REPOSITORY}" --ref "${DEFAULT_BRANCH:-main}")
+          # 带上合并产生的那个 sha：index.yml 用它认定「本次提交带进 main 的 pending」。
+          # 没带上时它退到本次 dispatch 的 ref 的 head，也就是同一个合并提交。
+          if [ -n "${MERGE_SHA:-}" ]; then ARGS+=(-f "sha=${MERGE_SHA}"); fi
+          # 带上本次审核 run id：index.yml 据此下载 module-audit-report 生成自动检查标签。
+          if [ -n "${AUDIT_RUN_ID:-}" ]; then ARGS+=(-f "audit_run_id=${AUDIT_RUN_ID}"); fi
+          for i in 1 2 3; do
+            if gh workflow run index.yml "${ARGS[@]}"; then
+              echo "已 dispatch Rebuild Index From Main（sha=${MERGE_SHA:-main 的当前 head}）—— 索引重建不再依赖本次审核 run 的结论。"
+              exit 0
+            fi
+            echo "第 ${i} 次 gh workflow run 失败，5 秒后重试"
+            sleep 5
+          done
+          echo "::warning::索引重建没能自动触发（gh workflow run 三次都失败）。索引此刻不会重建，人工兜底："
+          echo "::warning::gh workflow run index.yml -R ${GITHUB_REPOSITORY} -f sha=${MERGE_SHA:-<这次合并的提交>} -f audit_run_id=${AUDIT_RUN_ID:-<这次审核 run id>}"
+          exit 0
+      - name: 告知合并结果
+        # 这一步是**通知**，不是判据：它写的只是 PR 上的一条评论。评论失败不该把整条链判红 ——
+        # 一旦判红，那次 run 的结论就不是 success，index.yml 的 workflow_run 闸就会跳过索引重建
+        #（「索引永不自动重建」的触发条件之一正是它）。所以这一格显式 continue-on-error。
+        # ⚠️ 与上面那条「不许 continue-on-error」不冲突，两者性质相反：
+        #    · pending 凭据与来源复核（id: proof，§14.2）是**正确性闸门**，它失败必须红；
+        #    · 这一步只负责「把结果告诉投稿人」，让它影响判据等于把通知升格成闸门。
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          MODULE_ID: ${{ needs.audit.outputs.module_id }}
+        with:
+          script: |
+            // 合并 != 已入索引。这一步把两件事的先后讲明白，否则投稿者会在
+            // 「PR 已合并」之后看不到索引变化而以为流水线坏了。
+            const branch = context.payload.repository.default_branch;
+            const body = `## 已合并，索引稍后重建\n\n`
+              + `本 PR 已由审核流水线 squash 合并进 \`${branch}\`（批准依据：\`approve\` check 在该 head sha 上为 success）。\n\n`
+              + `- 模块 id：\`${process.env.MODULE_ID || '(未知)'}\`\n`
+              + `- 索引条目由 **Rebuild Index From Main** 这个 run 生成；它由合并成功后那一步**显式触发**（gh workflow run）：`
+              + `本次合并是用仓库令牌推的，不会触发新的 workflow，所以索引不靠 push 接；\n`
+              + `- 那一步会在 main 上回查 \`approve\` 的结论才盖审核章，所以它失败时模块**不会**进索引，`
+              + `原因写在那个 run 的日志里，也会贴回本 PR。\n`;
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
+
+  # -------------------------------------------------------------------
+  # 索引重建 PR 的合并只能发生在这里 —— 位置不是随便挑的。
+  #
+  # org 那个「不允许 GitHub Actions 创建/批准 PR」的开关，同时管住了「在一个与目标 PR
+  # 无关的 run 里合并 PR」。index.yml 由 workflow_run / workflow_dispatch 触发，它拿到的
+  # GITHUB_TOKEN 去合索引 PR 会拿到：
+  #   GraphQL: Resource not accessible by integration (mergePullRequest)
+  # 实测（run 38069741398 → 索引 PR #19）。而同一个 token 在 publish 作业里合**自己这条**
+  # 投稿 PR（#15）是成功的 —— 唯一区别就是 run 的触发上下文。
+  #
+  # 所以把合并放回 pull_request 上下文就通了，而且没多开任何口子：判据仍由同一条链上的
+  # kind/derive/approve 产出，凭据仍是 GITHUB_TOKEN，App 只负责写分支开 PR。
+  #
+  # 两个条件都要：
+  #   * index_pr —— 这条 PR 只动索引；少了它，任何改 scripts/docs 的维护 PR 也会被机器人合掉；
+  #   * index_derived —— 索引内容 = base 的推导结果（verify-index-pr.mjs 逐字段比过）；
+  #     少了它，手抄一份 json/modules.json 就能进 main —— 那正是整条链唯一在防的事。
+  # needs: approve 还额外保证「approve 红了就绝不合并」：job 默认要求 needs 的 job 成功。
+  # -------------------------------------------------------------------
+  merge-index:
+    name: Merge Index PR
+    needs: [audit, approve]
+    # 两条机器路由，都要 index_derived（内容确由 base 推导），差别只在批准证据是哪一半：
+    #   index_pr  —— 消费了有外部批准证据的 pending（投稿收录）
+    #   ledger_pr —— 动了处置台账，且 derive 那条链核全了机器章四条（含 report 那一步的逐字复核）
+    # 两个 output 由 kind 步互斥地导出（台账进过 diff 就不可能是 index_pr），所以这里不必再防「两个都真」。
+    # 写成 `index_pr || (ledger_pr && ledger_sealed)` 而不是把 ledger 那半并进第一个合取项：
+    # 少了 ledger_sealed 这一格，自动合并就又回到「内容自洽就够了」那个被打穿的形状。
+    if: needs.audit.outputs.index_derived == 'true' && (needs.audit.outputs.index_pr == 'true' || (needs.audit.outputs.ledger_pr == 'true' && needs.audit.outputs.ledger_sealed == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      actions: read
+    steps:
+      # 检的是 PR head 本身，不是 GitHub 默认的 merge ref：要比的「这条索引提交从哪个 main
+      # 分出来」只有 head 的历史里有答案。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # -------------------------------------------------------------------
+      # 过期索引 PR 的防护。
+      #
+      # 为什么需要它：`approve` 绑的是 head sha —— head 不动，那次推导判定的结论就一直挂着绿。
+      # 而 derive 比的是「PR 创建时」的 base。如果这期间 main 又前进了（比如又合了一条投稿），
+      # 这条 PR 的内容就已经不是当前 main 的函数了，合下去会把更新的索引退回去。
+      #
+      # 为什么不开 ruleset 的 strict_required_status_checks_policy：那是全局的，会同时要求
+      # **投稿 PR** 也必须分支最新才许合 —— 投稿方是不会 rebase 的机器人，两条投稿挨着进来
+      # 就会把前一条永久卡死（本轮实测：祖先检查冻死机器人投稿是同一个形状）。所以只在这条
+      # 链上补，不动全局保护配置。
+      #
+      # 判据沿用 derive 那一条，只是把 base 换成**此刻的 main**：索引内容仍然 ==
+      # buildIndex(当前 main, 本 PR 消费掉的 pending) 才合。
+      #   * main 这期间只进了维护类改动 → 推导结果不变 → 照样合（不会误伤）；
+      #   * main 这期间进了新投稿 → 新 pending 会出现在 base..head 的删除里，而这条 PR 的索引
+      #     没有它 → 判不一致、不合。那条新投稿自己会触发一次重建，开出覆盖两者的新索引 PR。
+      # -------------------------------------------------------------------
+      - name: 按当前 main 重推导一遍，只对得上才合
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.base_ref }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          FORCE_PREFIX: ${{ vars.MODULE_REPO_PREFIX || '' }}
+          REVIEWS_B64: ${{ needs.audit.outputs.ledger_reviews_b64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE_REF:-}" ]; then
+            echo "::error::这次运行不是来自 PR（dispatch 只重跑判定），索引合并要人工确认。"
+            exit 1
+          fi
+          if [ -z "${PR_NUMBER:-}" ]; then
+            echo "::error::这次运行没有 PR 上下文（workflow_dispatch 只能重跑判定），下一步没东西可合 —— 先红。"
+            exit 1
+          fi
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" >/dev/null 2>&1
+          BASE_SHA="$(git rev-parse "refs/remotes/origin/${BASE_REF}")"
+
+          PREFIX="$FORCE_PREFIX"
+          if [ -z "$PREFIX" ] && [ -d contrib/repo/pending ]; then PREFIX="contrib/repo"; fi
+          PENDING_DIR="${PREFIX:+$PREFIX/}pending"
+          INDEX_FILE="${PREFIX:+$PREFIX/}json/modules.json"
+          DISPOSITIONS_FILE="${PREFIX:+$PREFIX/}json/dispositions.json"
+          SCRIPTS_DIR="${PREFIX:+$PREFIX/}scripts"
+
+          # 索引 PR 分支由 Worker 从「投稿合并提交」派生，可能落后于当前 main（例如 main 随后合了
+          # 审核/推导脚本修复）。判定逻辑必须与 derive 那一步一样钉回当前 main 的 scripts/，
+          # 不能拿 PR 分支上携带的旧校验器放行 —— 既防误拒新投稿，也防旧逻辑绕过后来的收紧。
+          git checkout "$BASE_SHA" -- "$SCRIPTS_DIR"
+
+          echo "重推导：base=${BASE_SHA:0:8}（此刻的 ${BASE_REF}），head=$(git rev-parse --short HEAD)"
+          # --reviews 与 derive 那一步同名同路径：动了台账的那一半判据（机器章 + 复核结论）在这里
+          # 再取一次，用的仍是同一个脚本、同一套判据。不带它就是台账类 PR 在合并这一步退成
+          # 「内容对得上就合」，而那一步的结论绑的是 head sha —— 恰好是这条重推导存在的理由
+          # （base 变了要重算），不能当成已经查过。
+          # 两个 job 不共享工作区 ⇒ 复核结论由 audit job 经 output 传过来（base64：那份 reason 里
+          # 有投稿方可控的文字，直接拼进 shell 就是注入点）。传不到就是空文件 ⇒ verify-index-pr
+          # 按「一条都没复核」处理 ⇒ 不合。宁可红，不要在结论缺席时假装看见过它。
+          REVIEWS_FILE="ledger-reviews.json"
+          # 先删：这个文件名在仓库根上，PR 自己就能塞一份同名的假结论进来。
+          # 取不到 audit job 的结论时**必须**是「没有文件」，而不是「有 PR 带来的那份」。
+          rm -f "$REVIEWS_FILE"
+          if [ -n "${REVIEWS_B64:-}" ]; then
+            printf '%s' "${REVIEWS_B64}" | base64 -d > "$REVIEWS_FILE"
+            echo "复核结论已从 audit job 取回（$(wc -c < "$REVIEWS_FILE") 字节）"
+          else
+            echo "::warning::audit job 没有交出复核结论 —— 这一格按「没复核」处理，台账类 PR 在这里必然不合。"
+          fi
+          node "$SCRIPTS_DIR/verify-index-pr.mjs" --base "$BASE_SHA" --head HEAD \
+            --owner "$OWNER" --repo "$REPO" --pending-dir "$PENDING_DIR" \
+            --index-file "$INDEX_FILE" --dispositions-file "$DISPOSITIONS_FILE" \
+            --reviews "$REVIEWS_FILE" \
+            --report verify-at-merge.report.json
+
+      - name: 合并（squash：main 上每个索引状态都对应一个过检的 PR）
+        id: merge-to-main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PR_NUMBER:-}" ]; then
+            echo "::error::这次运行不是来自 PR（dispatch 只重跑判定），索引合并要人工确认。"
+            exit 1
+          fi
+          gh pr merge "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --squash
+          echo "索引 PR #${PR_NUMBER} 已 squash 合并：main 上的 json/modules.json 就是这次推导的结果。"
+
+      # -------------------------------------------------------------------
+      # 合并之后立刻让 CDN 上那份旧索引失效。
+      #
+      # 为什么这一步在这条链上，而不是「谁用 CDN 谁自己管」：下架的生效速度实际由 CDN 的
+      # TTL 决定，而不是由 main 决定。实测 2026-10-11 —— 索引 PR #34 把索引推空之后近
+      # 50 分钟，jsDelivr 上仍然返回下架前的 4 个模块，也就是订阅那个地址的 App 照样能装到
+      # 已被下架的包。「索引 = f(main)」在源站上成立，在用户手里不成立。
+      #
+      # 失效方向：合并已经发生，这一步红不撤销任何事，只是把「缓存还在发旧内容」变成看得见
+      # 的失败（要红，不要静默 0 —— 静默 0 等于那条下架在用户手里没发生过）。
+      # 脚本只内置 jsDelivr 的公开 purge GET；其它镜像一律报「无能为力」而不冻住流水线。
+      # -------------------------------------------------------------------
+      - name: 让 CDN 上那份旧索引立刻失效
+        shell: bash
+        env:
+          # repo variable 不会自动变成环境变量，得显式传 —— 否则 README 里写的
+          # 「其它镜像放进 CDN_PURGE_URLS」是一条配了也不生效的死配置。
+          CDN_PURGE_URLS: ${{ vars.CDN_PURGE_URLS }}
+          FORCE_PREFIX: ${{ vars.MODULE_REPO_PREFIX || '' }}
+        run: |
+          set -euo pipefail
+          # 与重推导步同一套布局探测：根布局 / contrib/repo 两种形态都认，不硬编脚本目录。
+          PREFIX="$FORCE_PREFIX"
+          if [ -z "$PREFIX" ] && [ -d contrib/repo/pending ]; then PREFIX="contrib/repo"; fi
+          SCRIPTS_DIR="${PREFIX:+$PREFIX/}scripts"
+          node "$SCRIPTS_DIR/purge-cdn.mjs"
+
+      # -------------------------------------------------------------------
+      # 通知 modules-site 立即同步酷安原帖。
+      #
+      # 为什么不能只靠 notify-modules-site.yml 的 push 触发：本作业用
+      # GITHUB_TOKEN 的 `gh pr merge` 合并索引 PR，GitHub 刻意不让
+      # GITHUB_TOKEN 产生的 push 再触发其他 workflow；所以索引 PR 自动合并后
+      # notify-modules-site 不会启动。这里在合并后直接发 repository_dispatch，
+      # 覆盖自动合并这条主路径；notify-modules-site 的 push 触发继续兜住人工合并。
+      # 没配 Secret 或通知失败只给 warning，不阻断已经完成的索引合并；
+      # modules-site 每 6 小时的定时同步仍会兜底。
+      # -------------------------------------------------------------------
+      - name: 通知 modules-site 同步酷安原帖
+        # 合并成功后即使后面的 CDN 清理失败也要通知；同步本身在独立仓库，失败只 warning。
+        if: always() && steps.merge-to-main.outcome == 'success'
+        shell: bash
+        env:
+          DISPATCH_TOKEN: ${{ secrets.MODULES_SITE_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISPATCH_TOKEN:-}" ]; then
+            echo "::warning::未配置 MODULES_SITE_DISPATCH_TOKEN，跳过立即同步；modules-site 的 6 小时定时同步仍会兜底。"
+            exit 0
+          fi
+          if ! curl -sS -f -X POST \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/SukiSU-Community/modules-site/dispatches" \
+            -d '{"event_type":"coolapk-index-updated"}'; then
+            echo "::warning::通知 modules-site 同步失败；modules-site 的 6 小时定时同步仍会兜底。"
+            exit 0
+          fi
+          echo "已通知 modules-site 执行酷安原帖同步"
+
