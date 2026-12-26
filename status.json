@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "ticket": "a290253a054570433ccb3f5c4e62abea",
+  "state": "failed",
+  "repo": "https://github.com/yufeng-liang/tsuki-module-import-e2e",
+  "at": 1798301549776,
+  "candidates": [],
+  "chosen": null,
+  "module": null,
+  "sha256": "",
+  "size": 0,
+  "message": "归档参数不完整或不合法（releaseId / assetId / sha256 / size / assetName 缺失）",
+  "code": "bad_payload",
+  "result": null
+}
