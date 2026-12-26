@@ -1,6 +1,6 @@
 {
   "name": "SukiSU-Ultra Modules",
-  "lastUpdate": 1798281134651,
+  "lastUpdate": 1798301924063,
   "modules": [
     {
       "id": "YH_YC",
@@ -119,6 +119,48 @@
           "repoTag": "oss-179",
           "repoDigest": "sha256:c7b99d668db58bb0acb51cbb01859b8c7736b978957d4dcad83bd177edb65e4d",
           "publishedAt": 1797760781038
+        }
+      ],
+      "verified": false,
+      "repoCoversLatest": true
+    },
+    {
+      "id": "tsuki-e2e-import-test",
+      "name": "E2E Repo Import Test",
+      "author": "yuhu",
+      "description": "E2E test module for repo import flow",
+      "uploader": "彧祜",
+      "coolapkUid": "2781460",
+      "submittedAt": 1798301803775,
+      "repoUrl": "https://github.com/yufeng-liang/tsuki-module-import-e2e",
+      "repoVerified": true,
+      "repoCheckedAt": 1798301803439,
+      "autoCheck": {
+        "schema": "sukisu-auto-check-v1",
+        "risk": "medium",
+        "features": [
+          "exec",
+          "binary"
+        ],
+        "counts": {
+          "high": 0,
+          "medium": 1,
+          "low": 0,
+          "info": 0
+        },
+        "checkedAt": 1798301852067
+      },
+      "versions": [
+        {
+          "version": "v1.0.0",
+          "versionCode": 100,
+          "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/c614fbee8b417f93833fe2d84b0a3d652b0af2afefbea1daa687aa939f461df1.zip",
+          "size": 628,
+          "time": 1798301803775,
+          "sha256": "c614fbee8b417f93833fe2d84b0a3d652b0af2afefbea1daa687aa939f461df1",
+          "repoTag": "v1.0.0",
+          "repoDigest": "sha256:c614fbee8b417f93833fe2d84b0a3d652b0af2afefbea1daa687aa939f461df1",
+          "publishedAt": 1798301924062
         }
       ],
       "verified": false,
