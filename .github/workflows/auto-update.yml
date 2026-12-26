@@ -7,13 +7,14 @@ on:
     - cron: '30 3 * * *'
   workflow_dispatch:
 
-# 与索引重建、审计互不锁：这里只读 GitHub、写 assets-v1 资产，PR 由 Worker 用 App 身份创建。
+# 与索引重建、审计互不锁：这里只读 GitHub、写 assets-v1 资产；PR 默认用 AUTO_PR_TOKEN
+# 直开（fine-grained PAT），未配置时显式回退 Worker /auto/pr（App 身份）。
 concurrency:
   group: auto-update
   cancel-in-progress: false
 
 permissions:
-  # 上传 zip 到索引仓的 assets-v1 Release 需要写 contents。
+  # 上传 zip 到索引仓的 assets-v1 Release 需要写 contents（用自带 GITHUB_TOKEN）。
   contents: write
 
 jobs:
@@ -21,12 +22,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      # 读仓库、查 Release、上传资产都用这个 token。自带的 GITHUB_TOKEN 就够；
-      # 不需要额外的 PAT（PAT 只在 Worker 创建 PR 时用到）。
+      # 读仓库、查 Release、上传资产都用这个 token。自带的 GITHUB_TOKEN 就够。
       GITHUB_TOKEN: ${{ github.token }}
-      # 投稿 Worker 的地址；/auto/pr 用它开 PR。在仓库 Variables 里配置。
+      # 【首选】开自动更新 PR 的 fine-grained PAT（modules-repo 的 Contents +
+      # Pull requests 读写）。配了它就走 PAT 直开，下面的 Worker 兜底变量被忽略。
+      AUTO_PR_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
+      # 【兜底】投稿 Worker 的地址；仅当 AUTO_PR_TOKEN 未配置时，/auto/pr 用它开 PR。
+      # 在仓库 Variables 里配置。
       WORKER_BASE: ${{ vars.WORKER_BASE }}
-      # 与 Worker 端 `wrangler secret put AUTO_PR_KEY` 同一个值。在仓库 Secrets 里配置。
+      # 【兜底】与 Worker 端 `wrangler secret put AUTO_PR_KEY` 同一个值。在仓库 Secrets 里配置。
       AUTO_PR_KEY: ${{ secrets.AUTO_PR_KEY }}
       # 资产存放的 Release tag，默认 assets-v1；需要改时在仓库 Variables 里配 RELEASE_TAG。
       RELEASE_TAG: ${{ vars.RELEASE_TAG || 'assets-v1' }}

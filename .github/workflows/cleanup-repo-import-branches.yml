@@ -1,0 +1,42 @@
+# 清理「从 GitHub 仓库导入模块投稿」留下的临时状态分支 import-<ticket>（计划 §5.3）。
+#
+# 每天定时跑一次，也可以在 Actions 页面手动触发。判定：远端 import-* 分支的最后提交
+# 超过 24 小时才删除（给客户端轮询、Worker 回调与人工排查留足窗口）。
+# 具体筛选/删除逻辑在 scripts/cleanup-import-branches.mjs（纯函数可单测），
+# 这里只负责 checkout、准备 Node 与注入 GITHUB_TOKEN。
+
+name: cleanup-repo-import-branches
+
+on:
+  schedule:
+    # 每天 UTC 18:23（北京时间次日 02:23），避开整点高峰；GitHub schedule 可能有几分钟延迟。
+    - cron: '23 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cleanup-repo-import-branches
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 准备 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.6'
+
+      - name: 删除超过 24 小时的 import-* 分支
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/cleanup-import-branches.mjs

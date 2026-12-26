@@ -9,7 +9,9 @@ conflicts.json
 # 台账复审 batch 的运行产物
 ledger-reviews.json
 
-# 审核引擎由 Worker /audit-bundle 临时落盘，绝不入库
+# 审核引擎由 audit-bundle 分支（modules-backend sync-audit-bundle.yml 同步）临时解包落盘，绝不入库
 audit/
+audit-bundle.manifest
+# 旧 Worker /audit-bundle JSON 链路的临时文件（端点下线后可一并清理）
 audit-bundle.json
 .audit-bundle-staging/

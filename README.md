@@ -641,6 +641,12 @@ JSON
 那段第 2 条得先纠正：**不触发检查的是用 `GITHUB_TOKEN` 推上去的提交**（作者 github-actions[bot]），
 App 名下的提交会正常触发 —— 投稿 PR #15 就是 App 开的，`audit`/`approve`/`Merge Approved PR` 照常跑完。
 
+> **2026-12-26 更新（计划 §14.1 C2/C3）**：索引 PR 与自动更新/复验 PR 改为 `AUTO_PR_TOKEN`
+> fine-grained PAT 直开优先（`scripts/lib/open-pr.mjs`），Worker `/rebuild-index`、`/auto/pr`
+> 仅保留为显式兜底；下文「四件事」记录的是当时 Worker 链路的真实踩坑，其中 tree 删除项 mode、
+> skip-ci 标记、`gh pr checks --watch` 等待、合并上下文四条经验在 PAT 链路下同样成立。
+> 配置与下线排期见上文「审核引擎快照链路（audit-bundle）」一节。
+
 真跑第一次死在四处，全都是「测试全绿但线上是死的」那同一类：
 
 1. **tree 的删除项缺 `mode`** → GitHub 把整棵树 422 掉：
@@ -877,7 +883,7 @@ node --test test/build-index.test.mjs   # 只跑这一个文件
 > 注意：`node --test test/`（带目录参数）在 Node 26 上会把 `test/` 当模块去解析而报错，
 > 用不带参数的 `node --test` 或上面的显式文件路径。
 
-覆盖 `build-index` 的三种核心情况：新增模块、追加版本、id 冲突不覆盖。另有 `verify-repos`、`auto-update`、`http-safe`、`zip`、`github-auto-pr` 几组测试：复验的故障语义（404 撤标 / 5xx 保留）、状态无变化时不动时间戳、两条发现路径与 pending 形状、SSRF/重定向/字节数上限、zip 解析与 `/auto/pr` 本地预检。这些测试全部离线，不联网。
+覆盖 `build-index` 的三种核心情况：新增模块、追加版本、id 冲突不覆盖。另有 `verify-repos`、`auto-update`、`http-safe`、`zip`、`github-auto-pr`、`open-pr`、`open-index-pr`、`audit-manifest` 几组测试：复验的故障语义（404 撤标 / 5xx 保留）、状态无变化时不动时间戳、两条发现路径与 pending 形状、SSRF/重定向/字节数上限、zip 解析、`/auto/pr` 本地预检与 Worker 兜底、PAT 直开 PR 的 Git Data API 序列/PR 更新/幂等复用、audit-bundle 清单校验。这些测试全部离线，不联网。
 
 > **这些单测由 CI 的 `selftest` 作业跑，而 `approve` 依赖它**（2026-10-11 接上的）：selftest 红
 > → approve 被 skip → required check 不成功 → 投稿与索引都停在门口。之前它们只在本地跑，那正是
@@ -912,28 +918,50 @@ node --test test/build-index.test.mjs   # 只跑这一个文件
    （含从无到有/从有到无）。任一不符 → 拒绝该模块并写原因，绝不带上错误数据开 PR。
    Release 资产没有 `digest`（GitHub 早期资产）时不下载也不拒死，按「仓库路径没有结果」回退。
 3. **提交**：zip 上传到本仓库的 `assets-v1` Release（asset 名是 `<sha256>.zip`，已存在则复用），
-   然后**一次性** POST 到 Worker 的 `/auto/pr`，带上 `pending/<id>/<versionCode>.json` 与
-   `json/repo-state.json`。上传失败或任何一步抛错，整个 run 红——不会只发一半。
+   然后开一个自动更新 PR，带上 `pending/<id>/<versionCode>.json` 与 `json/repo-state.json`。
+   默认用 `AUTO_PR_TOKEN`（fine-grained PAT）经 `scripts/lib/open-pr.mjs` 直开；未配置该 PAT 时
+   显式回退 Worker 的 `POST /auto/pr`（`AUTO_PR_KEY` 鉴权，旧链路，端点下线前保留）。
+   上传失败或任何一步抛错，整个 run 红——不会只发一半。
 
-一次最多提交 20 个模块（`/auto/pr` 单次最多 21 个文件，含状态文件）。
+一次最多提交 20 个模块（PR 单次最多 21 个文件，含状态文件；PAT 与 Worker 两条通道共用同一套
+`checkAutoPrFiles` 本地预检）。
 
 ### 部署与密钥（都不写进仓库）
 
+**首选通道（2026-12-26 起，计划 §14.1 C2/C3）：**
+
 | 位置 | 名称 | 作用 |
 |---|---|---|
-| Worker secret | `AUTO_PR_KEY` | `wrangler secret put AUTO_PR_KEY`；`/auto/pr` 用它校验 `X-Auto-Key` |
-| GitHub repo secret | `AUTO_PR_KEY` | 与上面**同值**；workflow 读它传给脚本 |
-| GitHub repo variable | `WORKER_BASE` | Worker 根地址（`vars.WORKER_BASE`） |
+| GitHub repo secret | `AUTO_PR_TOKEN` | fine-grained PAT，**仅**授权本仓 `Contents` 与 `Pull requests` 读写；`auto-update.yml`、`verify-repos.mjs`、`index.yml` 都用它直开/更新 PR |
 | GitHub repo variable | `RELEASE_TAG`（可选） | 资产 Release 的 tag，默认 `assets-v1` |
 
-还要先做两件事：
+**兜底通道（Worker 端点下线前保留，PAT 配齐后可不再维护）：**
+
+| 位置 | 名称 | 作用 |
+|---|---|---|
+| GitHub repo secret | `REBUILD_TOKEN` | 索引 PR 兜底：`index.yml` 的 `POST /rebuild-index` 用它校验 `x-rebuild-token`；旧的 `/audit-bundle` 也共用它（见下文「审核引擎快照链路」） |
+| GitHub repo variable | `SUBMIT_WORKER_URL` | 索引 PR 兜底用的 Worker 根地址（`index.yml` 的 `vars.SUBMIT_WORKER_URL`） |
+| GitHub repo secret | `AUTO_PR_KEY` | 自动更新/复验兜底：与 Worker 端 `wrangler secret put AUTO_PR_KEY` 同值，`/auto/pr` 校验 `X-Auto-Key` |
+| GitHub repo variable | `WORKER_BASE` | 自动更新/复验兜底用的 Worker 根地址（`vars.WORKER_BASE`，`audit.yml`/`ai-budget-calibrate.yml` 旧链路也曾用它，现已改走 audit-bundle 分支） |
+
+**跨仓密钥（配在 modules-backend，不在本仓）：**
+
+| 位置 | 名称 | 作用 |
+|---|---|---|
+| modules-backend repo secret | `AUDIT_SYNC_TOKEN` | fine-grained PAT，**仅**授权 `SukiSU-Community/modules-repo` 的 `Contents` 读写；`sync-audit-bundle.yml` 用它把 `audit/` 快照推到本仓 `audit-bundle` 分支。配置步骤见 modules-backend README |
+
+还要先做三件事：
 
 - 在仓库里建一个名为 `assets-v1` 的 Release（脚本只往上追加 asset，不负责创建 Release）；
 - 确认 Actions 的 `GITHUB_TOKEN` 有 `contents: write`（workflow 里已经声明，仓库默认权限为只读时
-  需要放开）。
+  需要放开）；
+- **把 PAT 所属账号加进 `SUBMISSION_PR_ACTORS` 白名单变量**（见下文「审核引擎快照链路」末尾的
+  「自动 PR 作者白名单」），否则自动更新/复验 PR 会被 `audit.yml` 的 repo-state 作者闸拦下。
 
 > 定时任务只会在**默认分支**上生效；在特性分支上推 workflow 不会开始每日运行。
-> `AUTO_PR_KEY` 只存在于 secrets 里，脚本从环境变量读取，不会打印、不会写进日志。
+> 所有 token/key 只存在于 secrets 里，脚本从环境变量读取，不会打印、不会写进日志。
+> 配置了 `AUTO_PR_TOKEN` 时**不会**静默回退 Worker（避免「以为走 PAT 其实走了旧链路」）；
+> 只有该 secret 缺失时才走 Worker 兜底，且日志会明确打印当前通道（`transport: pat|worker`）。
 
 ### 本地手动跑
 
@@ -954,6 +982,88 @@ node scripts/auto-update.mjs --dry-run --summary /tmp/auto-update.md
 传到哪个仓库的 `assets-v1`）；`verify-repos.mjs` 同样要求 `GITHUB_TOKEN`（公开仓库不带也容易撞 rate limit）。
 `json/repo-state.json` 由脚本维护，**不要手改**：结论没变时它连 `checkedAt` 都不动，
 所以「没有变化」不会每天开一个只改时间戳的 PR。
+
+## 审核引擎快照链路（audit-bundle，计划 §14.1 C1）
+
+审核引擎 `audit/`（`scan.mjs`、`risk-rules.mjs`、AI prompt、`calibration-*` 等）只保存在私有仓
+modules-backend，公开仓不保存。2026-12-26 起，取码链路从 Worker `GET /audit-bundle` 改为
+**私有仓直推受保护分支**：
+
+1. modules-backend 的 `.github/workflows/sync-audit-bundle.yml` 在 main 的 `audit/**` 变更时
+   （也可手动 `workflow_dispatch`），用 `AUDIT_SYNC_TOKEN` 把 `audit/` 整棵快照推到本仓独立分支
+   `audit-bundle`，并在分支根写 `audit-bundle.manifest`（每个文件的路径、sha256、git 模式
+   `100644/100755`，按路径排序）。
+2. 本仓 `audit.yml` / `ai-budget-calibrate.yml` 不再请求 Worker，而是：
+   - `git fetch origin +refs/heads/audit-bundle:refs/remotes/origin/audit-bundle`；
+   - 确认该引用存在，并用 `git ls-remote` 比对远端当前 tip；
+   - `git archive refs/remotes/origin/audit-bundle audit audit-bundle.manifest | tar -x`
+     只解出 `audit/` 与清单（不碰工作树其它文件）；
+   - `node scripts/verify-audit-manifest.mjs audit-bundle.manifest .` 逐文件核对
+     **文件集合严格相等 + sha256 + 模式**：缺文件、多文件、摘要或模式不符一律非 0 退出（fail closed）。
+3. 信任边界：审核代码**只来自固定的 `audit-bundle` 分支引用**。PR HEAD 里自带的 `audit/` 在
+   `audit.yml` 的 pin 步已被 `rm -rf`，永远不会被执行；`scripts/`、`json/` 同样钉回 base 版本。
+   清单校验器本身（`scripts/verify-audit-manifest.mjs` 与 `scripts/lib/audit-manifest.mjs`）在
+   首次迁移窗口会由 pin 步从 PR HEAD 引导一次，进 main 后也只认 base 版本。
+
+### 首次上线顺序（顺序反了会有意失败）
+
+1. **modules-backend** 配置 repo secret `AUDIT_SYNC_TOKEN`（fine-grained PAT，仅授权
+   `SukiSU-Community/modules-repo` 的 **Contents 读写**，不给 Pull requests / Issues / Actions），
+   合并 `sync-audit-bundle.yml` 后在 Actions 页面手动 `workflow_dispatch` 跑一次，确认本仓出现
+   `audit-bundle` 分支且根目录有 `audit-bundle.manifest`；
+2. **本仓**配置 `AUTO_PR_TOKEN`（见上一节密钥表），并完成下面的「自动 PR 作者白名单」；
+3. 再合并本仓切换 `audit.yml` / `ai-budget-calibrate.yml` / `index.yml` / `auto-update.yml` 的 PR。
+
+若先合了本仓切换 PR 而 `audit-bundle` 分支还不存在，审核工作流会在取码步明确报错并提示先跑
+sync workflow，**不会**回退执行 PR 自带的 `audit/`（这是刻意的安全失败）。
+
+### 分支保护（必须在 GitHub 组织/仓库设置里配）
+
+- 给 `audit-bundle` 分支配 branch ruleset：只允许 `AUDIT_SYNC_TOKEN` 对应的维护者/机器人身份
+  推送，禁止通过 PR 合入、禁止 force push（或仅允许同步 workflow 使用的身份）。
+- **保密性风险（须知）**：本仓是公开仓，`audit-bundle` 分支同样公开可读。新链路只保证
+  **完整性**——投稿者改不到给自己打分的审核代码；它不再保留旧 Worker `/audit-bundle` 时代的
+  **保密性**（旧设计里 `audit/` 只存在于私有仓，见 modules-backend `worker/src/audit-bundle.ts`
+  头注释）。若以后要求审核规则继续保密，应把快照目标改到私有仓的分支，本仓 workflow 改用只读
+  PAT 拉取。
+
+### 自动 PR 作者白名单（`SUBMISSION_PR_ACTORS`，必配）
+
+`audit.yml` 有两道作者闸都读同一个仓库变量 `vars.SUBMISSION_PR_ACTORS`（逗号/空白分隔，
+大小写不敏感，默认 `sukisu-module-submissions[bot]`，即旧 Worker GitHub App 的登录名）：
+
+- **repo-state 闸**：PR 改了 `json/repo-state.json` 时，作者必须在白名单内（复验/自动更新 PR 都会改）；
+- **proof 来源闸**：PR 新增/修改了 `pending/<id>/<versionCode>.json` 时，`verify-pending-proof.mjs`
+  要求 PR 作者在白名单内（自动更新 PR 会新增 pending；索引 PR 只删除 pending，不受此闸影响）。
+
+改用 `AUTO_PR_TOKEN` 直开后，PR 作者是 **PAT 所属的 GitHub 账号**。请在本仓
+Settings → Variables → Actions 里把该登录名追加到 `SUBMISSION_PR_ACTORS`（保留旧 bot 名，
+兜底期内 Worker 通道仍可能开 PR）。否则自动更新 PR 会被上述闸门拒绝（workflow 日志会打印
+PR 作者与当前白名单，照抄即可）。
+
+### 端点下线排期（Worker `/audit-bundle`、`/auto/pr`、`/rebuild-index`）
+
+当前是「PAT 优先 + Worker 显式兜底」双轨期，建议按下面节奏下线，不要一次性删：
+
+1. **观察期（建议一个发布周期，约 1–2 周）**：确认 `AUDIT_SYNC_TOKEN` 快照链路、
+   `AUTO_PR_TOKEN` 开 PR（自动更新 / 复验 / 索引重建）全部稳定；在 Worker 访问日志里确认三个旧端点
+   已无调用（本地脚本与未升级的 workflow 可能仍在调）。
+2. **标记弃用**：在 Worker 三个端点的响应与日志里加 deprecated 标记和访问统计；本仓 README 与
+   workflow 注释写明计划移除时间。此阶段不删代码、不删 secret。
+3. **确认零调用后删除**：
+   - modules-backend Worker：删 `/audit-bundle`、`/auto/pr`、`/rebuild-index` 路由及
+     `worker/src/audit-bundle.ts` 等专用代码（由 Worker 维护者在对应 PR 处理）；
+   - 本仓：删 `scripts/lib/auto-pr.mjs` 的 `postAutoPr` 兜底（`checkAutoPrFiles` 预检保留，
+     `open-pr.mjs` 仍在用）、`scripts/apply-audit-bundle.mjs` 与其测试、workflow 里的
+     `WORKER_URL` / `REBUILD_TOKEN` / `AUTO_PR_KEY` 兜底 env 与 `vars.SUBMIT_WORKER_URL` /
+     `vars.WORKER_BASE` 引用；
+   - 密钥：撤销本仓 `REBUILD_TOKEN`、`AUTO_PR_KEY` secrets 与 modules-backend Worker 侧同名
+     secret；`AUTO_PR_TOKEN`、`AUDIT_SYNC_TOKEN` 保留。
+4. **顺序注意**：`REBUILD_TOKEN` 同时服务旧 `/audit-bundle` 与 `/rebuild-index`，必须等审核取码与
+   索引 PR 两个调用方都切完才能删。
+5. **回滚**：Worker 端点删除前，回滚只需 revert 本仓与 modules-backend 的 workflow/脚本 PR，
+   旧端点与旧 secret 仍在，链路立即恢复；若 Worker 端点也已删除，则需连同 Worker 部署一起回滚。
+   任何回滚都**不得**让 `audit.yml` 改回执行 PR HEAD 里的 `audit/`。
 
 ## 处置（下架 / 拉黑）
 

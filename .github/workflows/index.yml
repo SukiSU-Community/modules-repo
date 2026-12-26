@@ -257,24 +257,26 @@ jobs:
           node "$SCRIPTS_DIR/validate-index.mjs" "$INDEX_FILE"
 
       # -------------------------------------------------------------------
-      # 把改动集交给 Worker，由 GitHub App 开索引 PR —— 这一步不是可选的复杂度。
+      # 开索引 PR：AUTO_PR_TOKEN（fine-grained PAT）直开优先，Worker /rebuild-index 显式兜底。
       #
-      # 为什么不能在这里 `git push` + `gh pr create`（两条都是实测撞上的）：
+      # 为什么不能直接用 Actions 自带 GITHUB_TOKEN `gh pr create`（两条都是实测撞上的）：
       #   1. org `SukiSU-Community` 禁止 GitHub Actions 创建/批准 PR：
       #      `pull request create failed: GraphQL: GitHub Actions is not permitted to
       #      create or approve pull requests`，仓库级同名开关 PATCH 返回 409
       #      「The organization does not allow ...」；
-      #   2. 机器人写的提交**不触发** pull_request 检查：Actions 推上来的索引分支开成 PR 后
-      #      `no checks reported`（`gh pr checks` 空），而人工补一个自己名下的提交后检查立刻跑。
-      #      没有 `approve`，ruleset 就永远不放行合并 —— 索引 PR 会卡成死局。
+      #   2. GITHUB_TOKEN 写的提交**不触发** pull_request 检查：Actions 推上来的索引分支
+      #      开成 PR 后 `no checks reported`（`gh pr checks` 空），而人工补一个自己名下的
+      #      提交后检查立刻跑。没有 `approve`，ruleset 就永远不放行合并 —— 索引 PR 卡成死局。
       #
-      # App 名下的提交两个问题都没有：投稿 PR #4 就是它开的，audit/derive/approve 照常跑。
-      # 所以分工是：Actions 盖章 + 算索引 + 校验（凭据仍在它自己手里，够不着 GitHub 写入），
-      # Worker 用 App 身份写分支开 PR，Actions 再等绿并合并。
+      # 现在的首选是 AUTO_PR_TOKEN（一个只授 modules-repo Contents + Pull requests
+      # 读写的 fine-grained PAT）：它以 PAT 所属身份写分支、开 PR，提交与 PR 都像普通用户
+      # 一样触发 audit/derive/approve，绕开上面两道限制。旧的 Worker GitHub App 链路
+      # （WORKER_URL + REBUILD_TOKEN → POST /rebuild-index）保留为显式兜底，端点下线前不删。
       #
-      # 环不会自转：标题带 [skip ci]（Worker 端还会兜底补一次），squash 后的合并提交继承它。
+      # 环不会自转：标题带 [skip ci]（PAT 链路在提交信息里剥除该标记，只留在 PR 标题；
+      # Worker 端还会兜底补一次），squash 后的合并提交继承它。
       # -------------------------------------------------------------------
-      - name: 把改动集交给 Worker，由 App 开索引 PR
+      - name: 开索引 PR（AUTO_PR_TOKEN 直开优先，Worker 兜底）
         id: openpr
         if: steps.stamp.outcome == 'success' && github.event.inputs.dry_run != 'true'
         shell: bash
@@ -284,6 +286,9 @@ jobs:
           PENDING_DIR: ${{ steps.layout.outputs.pending_dir }}
           SCRIPTS_DIR: ${{ steps.layout.outputs.scripts_dir }}
           SHA: ${{ steps.layout.outputs.sha }}
+          # 首选通道：fine-grained PAT（modules-repo Contents + Pull requests 读写）
+          AUTO_PR_TOKEN: ${{ secrets.AUTO_PR_TOKEN }}
+          # 兜底通道（PAT 未配置时使用）：Worker /rebuild-index
           WORKER_URL: ${{ vars.SUBMIT_WORKER_URL }}
           # 走 env 不走命令行：命令行参数会出现在 runner 的进程列表与日志回显里
           REBUILD_TOKEN: ${{ secrets.REBUILD_TOKEN }}
@@ -296,9 +301,13 @@ jobs:
             echo "索引与 pending 都没有变化，不开 PR。"
             exit 0
           fi
-          if [ -z "${WORKER_URL:-}" ]; then
-            echo "::error::没配仓库变量 SUBMIT_WORKER_URL（投稿 Worker 的 https 地址），开不出索引 PR。"
-            echo "::error::索引没更新，但改动已算好：配上变量后重跑本 workflow（或 dispatch 填 sha）即可。"
+          # 两条通道至少要有一条：PAT 齐全，或 Worker 地址 + REBUILD_TOKEN 齐全。
+          if [ -z "${AUTO_PR_TOKEN:-}" ] \
+             && { [ -z "${WORKER_URL:-}" ] || [ -z "${REBUILD_TOKEN:-}" ]; }; then
+            echo "::error::没有可用的索引 PR 通道，二选一配置："
+            echo "::error::  1) secrets.AUTO_PR_TOKEN：fine-grained PAT（modules-repo 的 Contents + Pull requests 读写），推荐；"
+            echo "::error::  2) vars.SUBMIT_WORKER_URL + secrets.REBUILD_TOKEN：Worker /rebuild-index 兜底。"
+            echo "::error::索引没更新，但改动已算好：配上后重跑本 workflow（或 dispatch 填 sha）即可。"
             exit 1
           fi
           BRANCH="index/rebuild-${RUN_ID}"
@@ -306,6 +315,7 @@ jobs:
           # 合并提交 SHA：两者在「目标提交之后 main 又前进过」时不同，用旧 SHA 分叉会让
           # 索引 PR 与当前 main 冲突。目标 SHA 只负责认定本次带入了哪些 pending。
           BRANCH_BASE_SHA="$(git rev-parse HEAD)"
+          # --worker 仅在 AUTO_PR_TOKEN 缺失时被脚本使用（Worker 兜底）；PAT 模式下忽略。
           node "$SCRIPTS_DIR/open-index-pr.mjs" \
             --root "$GITHUB_WORKSPACE" \
             --worker "$WORKER_URL" \
@@ -313,7 +323,7 @@ jobs:
             --base-sha "$BRANCH_BASE_SHA" \
             --out-file pr-url.txt \
             --body "$(cat <<'BODY'
-          索引重建，由 `Rebuild Index From Main` 生成，提交由投稿 Worker 的 GitHub App 写出。
+          索引重建，由 `Rebuild Index From Main` 生成；默认经 `AUTO_PR_TOKEN`（fine-grained PAT）直开，未配置时由投稿 Worker 的 GitHub App 兜底写出。
 
           审核章的证据不在这里，而在被合并的那个投稿 PR 上：`approve` check 在其
           head sha 上为 success。要复核就顺着 pending 条目里的 `audit.verify` 命令查。

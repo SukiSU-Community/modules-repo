@@ -199,9 +199,13 @@ Worker 的定时器是自动那一条（每 30 分钟捞一批成立的举报，
   提交过这条举报」——CI 读不到 Worker 的 KV，而包是公开的，攻击者自己就能从里面挑一段文字出来。
   所以凭据泄露的爆炸半径仍然是「公开指控具体的人」，只是从「任何包」降到「已上架的包」。
 - 机器章**不是**「有人看过」的替身，而是「有一次运行把证据钉死了」的替身。
-  那次运行的正确性取决于扫描器与规则本身 —— `audit/` 已迁移到私有 `modules-backend`：每个 PR 的
-  `audit.yml` 都先用 `REBUILD_TOKEN` 从 Worker 的 `/audit-bundle` 拉取受保护的规则代码，投稿改不到
-  给自己打分的代码；公开仓的 `scripts/` 与 `json/` 仍从 base commit 恢复。这一条写在 `audit.yml` 开头。
+  那次运行的正确性取决于扫描器与规则本身 —— `audit/` 只保存在私有 `modules-backend`：2026-12-26 起，
+  modules-backend 的 `sync-audit-bundle.yml` 用 `AUDIT_SYNC_TOKEN` 把 `audit/` 快照连同 sha256 清单
+  推到本仓受保护的 `audit-bundle` 分支；每个 PR 的 `audit.yml` 只 `git fetch` 该固定分支并经
+  `scripts/verify-audit-manifest.mjs` 校验文件集合与摘要后解包执行，投稿改不到给自己打分的代码
+  （PR HEAD 自带的 `audit/` 在 pin 步被删除）；公开仓的 `scripts/` 与 `json/` 仍从 base commit 恢复。
+  旧 Worker `/audit-bundle`（`REBUILD_TOKEN`）为下线前兜底。注意公开仓的 `audit-bundle` 分支公开可读，
+  新链路保证完整性而非保密性，详见 README「审核引擎快照链路（audit-bundle）」。这一条写在 `audit.yml` 开头。
 - 索引仓库的 ruleset 只有 `approve` 一条 required check、`bypass_actors` 为空
   （2026-10-21 实测 `protect-main-v2` id 24842685）。也就是说**改了这条 ruleset 就等于改了治理**，
   而这件事不留台账记录 —— 它是 GitHub 的组织设置，不在这个仓库的 diff 里。

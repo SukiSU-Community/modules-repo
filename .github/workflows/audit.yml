@@ -139,8 +139,10 @@ jobs:
 
       # 复验缓存 `json/repo-state.json` 决定徽章真伪：它说某模块「仓库已验」，
       # build-index 就把 repoVerified 投影进 modules.json。复验 / 自动更新两条合法路线
-      # 都是经 Worker 的 GitHub App 身份开 PR（见 scripts/verify-repos.mjs、auto-update.mjs），
-      # 但人也能在 PR 里手改——所以这里先堵住「非白名单账号改 state」这条路。
+      # 由 scripts/open-pr.mjs 用 AUTO_PR_TOKEN 直开 PR（PAT 身份；未配置时兜底 Worker
+      # GitHub App，见 scripts/verify-repos.mjs、auto-update.mjs），但人也能在 PR 里手改
+      # ——所以这里先堵住「非白名单账号改 state」这条路；PAT 所属账号也要加进
+      # SUBMISSION_PR_ACTORS（见 README「自动 PR 作者白名单」）。
       # 这不是完整信任根（直接 push main 仍绕过 PR），但它把「开个 PR 就能伪造徽章」
       # 这条最容易走的路关掉了；后续若要更强，得让 audit 对 state 每条声明重新核 GitHub。
       # 白名单与投稿 PR（proof 步）同源：vars.SUBMISSION_PR_ACTORS，默认 App 登录名；
@@ -235,7 +237,8 @@ jobs:
       #    的唯一一道防线。索引取自 PR 分支，就等于让投稿人自己声明这是首次收录。
       #
       #    做法是 scripts/ 与 json/ 两棵树从 base 的 commit 恢复；audit/ 整棵删掉，
-      #    随后从私有 modules-backend 拉取 —— PR 新塞进来的任何扫描器都活不过这个 rm。
+      #    随后只从受保护的 audit-bundle 分支取（见下一步，§14.1 C1）——
+      #    PR 新塞进来的任何扫描器都活不过这个 rm。
       #    pending/ 保持来自 PR（那才是要审的投稿内容）。
       # ---------------------------------------------------------------
       - name: 把扫描器、合并逻辑与索引钉回 base 版本
@@ -274,7 +277,7 @@ jobs:
           #
           # 这道闸真正要防的是「拿一条古老分支当基准，用旧扫描器/旧索引给自己定罪」，
           # 而那个东西已经被上面的钉定 + 下面的复核挡住了：scripts/、json/ 一律取自
-          # BASE_SHA，audit/ 则取自私有 modules-backend。所以这里改成：把当前 base 合进工作树（不提交），
+          # BASE_SHA，audit/ 则取自受保护的 audit-bundle 分支。所以这里改成：把当前 base 合进工作树（不提交），
           # 只有真的**合不动**才拒绝 —— 那才是必须让投稿者处理的情况。
           #
           # 2026-10-17 一条对自己人说的话：这一格原来写的是 `... >/dev/null 2>&1`，把 git 的原话
@@ -306,8 +309,9 @@ jobs:
             exit 1
           fi
 
-          # audit/ 已迁到私有 modules-backend：base 里没有这棵树，不能走下面的钉定循环。
-          # 先彻底删掉（包括 PR 自带的任何 audit/），随后由「拉取私有审核引擎」从 Worker 取。
+          # audit/ 不在公开仓 base 里（由 modules-backend 同步到 audit-bundle 分支），
+          # 不能走下面的钉定循环。先彻底删掉（包括 PR 自带的任何 audit/），
+          # 随后由「从 audit-bundle 分支取私有审核引擎」一步重新解出并校验清单。
           rm -rf audit
           for d in scripts json; do
             if git ls-tree -r --name-only "$BASE_SHA" -- "$d" | grep -q .; then
@@ -326,48 +330,78 @@ jobs:
             exit 1
           fi
 
-          # 首次迁移引导：base 还没有 scripts/apply-audit-bundle.mjs 时，本 PR 必须自带它。
-          # 这个例外只在 base 缺文件时触发；一旦文件进了 main，后续每个 PR 都只认 base 版本。
-          if ! git cat-file -e "$BASE_SHA:scripts/apply-audit-bundle.mjs" 2>/dev/null; then
-            if git cat-file -e "HEAD:scripts/apply-audit-bundle.mjs" 2>/dev/null; then
-              git checkout HEAD -- scripts/apply-audit-bundle.mjs
-            else
-              echo "::error::base 与 PR 都没有 scripts/apply-audit-bundle.mjs，无法拉取私有审核引擎。"
-              exit 1
+          # 首次迁移引导（audit-bundle 直推链路，计划 §14.1 C1）：base 还没有清单校验器时，
+          # 从本 PR HEAD 取这两个**只读校验**脚本，否则下一步解包后没有脚本可跑。
+          # 这个例外只在 base 缺文件的迁移窗口触发；一旦进了 main，后续每个 PR 都只认 base 版本
+          # （上面的钉定循环已把 scripts/ 整体恢复成 BASE_SHA，这里不会覆盖已有文件）。
+          for f in scripts/verify-audit-manifest.mjs scripts/lib/audit-manifest.mjs; do
+            if ! git cat-file -e "$BASE_SHA:$f" 2>/dev/null; then
+              if git cat-file -e "HEAD:$f" 2>/dev/null; then
+                git checkout HEAD -- "$f"
+              else
+                echo "::error::base 与 PR 都没有 $f，无法校验 audit-bundle 清单。"
+                exit 1
+              fi
             fi
-          fi
+          done
           echo "已钉回 base：$BASE_SHA（scripts/ json/ 与之一致；audit/ 已清空）"
 
       # ---------------------------------------------------------------
-      # 0.5 拉取私有审核引擎
+      # 0.5 从 audit-bundle 分支取私有审核引擎（计划 §14.1 C1，替代 Worker /audit-bundle）
       #
-      # 公开仓不再保存 audit/（scan.mjs / risk-rules.mjs / AI prompt 都在私有
-      # modules-backend）。这里用 REBUILD_TOKEN 向 Worker 的 /audit-bundle 取一份
-      # 只含 audit/ 的 JSON，校验后落到仓库根 audit/，后面的步骤完全照旧。
+      # 公开仓不保存 audit/（scan.mjs / risk-rules.mjs / AI prompt 都在私有 modules-backend）。
+      # modules-backend 的 .github/workflows/sync-audit-bundle.yml 在 main 的 audit/ 变更后，
+      # 把快照推到本仓受保护的 audit-bundle 分支，并在分支根写 audit-bundle.manifest
+      # （每个文件的路径 + sha256 + git 模式）。
+      #
+      # 信任边界（§14.5 第 3 条）：
+      #   * 只认 origin/audit-bundle 这个固定分支引用，绝不使用 PR HEAD 自带的 audit/
+      #     （PR 里的 audit/ 已在 pin 步 rm -rf）；
+      #   * fetch 后用 ls-remote 比对远端 tip，防止本地 remote-tracking 引用被改写；
+      #   * git archive 只解出 audit/ 子树与清单，不碰工作树其它文件；
+      #   * verify-audit-manifest.mjs 逐文件核对「文件集合 + sha256 + 模式」，
+      #     缺文件 / 多文件 / 摘要不符一律 fail closed，后面的扫描不会执行。
+      # 读取用 checkout 自带的 GITHUB_TOKEN（contents: read），不需要额外 secret。
       # ---------------------------------------------------------------
-      - name: 拉取私有审核引擎
+      - name: 从 audit-bundle 分支取私有审核引擎
         id: auditbundle
         shell: bash
         env:
-          WORKER_BASE: ${{ vars.WORKER_BASE || 'https://sukisu-module-submit.lyfsearch.workers.dev' }}
-          AUDIT_BUNDLE_TOKEN: ${{ secrets.REBUILD_TOKEN }}
+          AUDIT_BUNDLE_BRANCH: audit-bundle
         run: |
           set -euo pipefail
-          if [ -z "${AUDIT_BUNDLE_TOKEN:-}" ]; then
-            echo "::error::缺少 secrets.REBUILD_TOKEN，无法拉取私有审核引擎。"
+
+          # 1) 只 fetch 固定分支的固定 refspec，明确落到 remote-tracking 引用。
+          git fetch --no-tags --depth=1 origin \
+            "+refs/heads/${AUDIT_BUNDLE_BRANCH}:refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}"
+
+          # 2) 引用必须存在：分支还没建 = 上线顺序错了（应先在 modules-backend 手动跑一次
+          #    sync-audit-bundle.yml）。明确失败，不回退 PR HEAD，也不回退旧 Worker 端点。
+          if ! git rev-parse --verify --quiet \
+              "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}^{commit}" >/dev/null; then
+            echo "::error::远端不存在 ${AUDIT_BUNDLE_BRANCH} 分支，无法取得审核引擎。"
+            echo "::error::请先在 modules-backend 手动触发 sync-audit-bundle.yml（workflow_dispatch）生成快照。"
             exit 1
           fi
-          rm -rf audit audit-bundle.json
-          HTTP_CODE=$(curl -sS -o audit-bundle.json -w '%{http_code}' \
-            -H "x-audit-token: ${AUDIT_BUNDLE_TOKEN}" \
-            "${WORKER_BASE%/}/audit-bundle")
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "::error::拉取私有审核引擎失败：HTTP ${HTTP_CODE}"
-            head -c 800 audit-bundle.json || true
+          BUNDLE_SHA="$(git rev-parse "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}")"
+
+          # 3) 与远端当前 tip 复核一致：fetch 到的引用必须就是服务器上的分支头。
+          REMOTE_SHA="$(git ls-remote --heads origin "${AUDIT_BUNDLE_BRANCH}" | awk '{print $1}')"
+          if [ -z "${REMOTE_SHA:-}" ] || [ "$REMOTE_SHA" != "$BUNDLE_SHA" ]; then
+            echo "::error::audit-bundle 引用与远端 tip 不一致（local=${BUNDLE_SHA:0:12} remote=${REMOTE_SHA:-空}），拒绝取审核代码。"
             exit 1
           fi
-          node scripts/apply-audit-bundle.mjs audit-bundle.json .
-          rm -f audit-bundle.json
+          echo "audit-bundle tip: ${BUNDLE_SHA}"
+
+          # 4) 只从该提交归档 audit/ 子树与清单；先清掉工作树残留，避免旧文件混进校验。
+          rm -rf audit audit-bundle.manifest
+          git archive --format=tar \
+            "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}" audit audit-bundle.manifest \
+            | tar -x -C "$GITHUB_WORKSPACE"
+
+          # 5) 清单校验：文件集合、sha256、模式全部一致，否则直接失败（fail closed）。
+          node scripts/verify-audit-manifest.mjs audit-bundle.manifest "$GITHUB_WORKSPACE"
+
           test -f audit/scan.mjs
           test -f audit/risk-rules.mjs
           node --check audit/scan.mjs
