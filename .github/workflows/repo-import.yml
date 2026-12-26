@@ -1,0 +1,73 @@
+# 从 GitHub 仓库导入模块投稿（Actions 侧代取包）。
+#
+# 触发方只有投稿 Worker：Worker 校验 session / 限流 / 票据 / 闸门后，用 GitHub App
+# installation token 发 repository_dispatch（event_type=repo-import）。本工作流：
+#   mode=resolve：列上游 Release → 选 zip → 下载校验解析 module.prop → 把 status.json
+#                 force push 到临时 orphan 分支 import-<ticket>（客户端轮询 raw 读取）；
+#   mode=archive：提交后重新下载上游 asset 复核 sha/size → 上传到 modules-repo 存放
+#                 Release → 回调 Worker /repo-import/complete 开 PR → 写 done/failed。
+#
+# 安全要点（计划 §9）：
+#   - PAYLOAD_JSON 只经 env 传入，绝不拼进 shell（防注入）；payload 里没有任何 session token；
+#   - 仅 contents: write（推 import-* 分支 + 传 release asset），不新增其它权限；
+#   - 同一 ticket 的 run 用 concurrency 串行，cancel-in-progress: false（状态文件会互相覆盖）；
+#   - 任何业务失败都由脚本自己写 error/failed 状态并 exit 0；只有脚本/基础设施异常时，
+#     最后一个「失败兜底」step 才会跑 --fail-fallback 通知 Worker 并尽力落 failed。
+#
+# 需要在仓库 Settings → Secrets 配置：
+#   REPO_IMPORT_HOOK_KEY      与 Worker wrangler secret 同名同值（32+ 字节随机串）
+# 可选：
+#   REPO_IMPORT_READ_TOKEN    只读公开仓库的 PAT；不配则匿名（GITHUB_TOKEN 也可读公开仓）
+# 可选 Variables：
+#   MODULE_DATA_WORKER_BASE   Worker 基址，缺省 https://sukisu-module-api.pages.dev
+
+name: repo-import
+
+on:
+  repository_dispatch:
+    types: [repo-import]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repo-import-${{ github.event.client_payload.ticket }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 准备 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.6'
+
+      - name: repo-import
+        env:
+          # 整个 client_payload 作为 JSON 经环境变量传入，不拼进 run 脚本。
+          PAYLOAD_JSON: ${{ toJSON(github.event.client_payload) }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 可选：读上游公开仓库 API 的只读 PAT；缺省回退匿名 / GITHUB_TOKEN。
+          READ_TOKEN: ${{ secrets.REPO_IMPORT_READ_TOKEN }}
+          REPO_IMPORT_HOOK_KEY: ${{ secrets.REPO_IMPORT_HOOK_KEY }}
+          WORKER_BASE: ${{ vars.MODULE_DATA_WORKER_BASE || 'https://sukisu-module-api.pages.dev' }}
+        run: node scripts/repo-import.mjs
+
+      # 主 step 异常退出（非业务失败：业务失败脚本会写状态并 exit 0）时的兜底：
+      # 通知 Worker 失败并尽力把 status.json 置为 failed。env 必须与上一步完全一致。
+      - name: 失败兜底
+        if: failure()
+        env:
+          PAYLOAD_JSON: ${{ toJSON(github.event.client_payload) }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          READ_TOKEN: ${{ secrets.REPO_IMPORT_READ_TOKEN }}
+          REPO_IMPORT_HOOK_KEY: ${{ secrets.REPO_IMPORT_HOOK_KEY }}
+          WORKER_BASE: ${{ vars.MODULE_DATA_WORKER_BASE || 'https://sukisu-module-api.pages.dev' }}
+        run: node scripts/repo-import.mjs --fail-fallback

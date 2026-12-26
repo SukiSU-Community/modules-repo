@@ -21,6 +21,7 @@ import {
   main,
   INDEX_FILE,
 } from '../scripts/open-index-pr.mjs';
+import { createGitHubMock, happyPathHandler } from './github-mock.mjs';
 
 function git(root, args) {
   return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' });
@@ -126,6 +127,8 @@ test('没有 token：一个请求都不发', async () => {
   let called = 0;
   const log = fakeLog();
   const rc = await main(['--worker', 'https://w', '--branch', 'index/rebuild-1', '--base-sha', 'f'.repeat(40), '--root', repoFixture()], {
+    env: {},
+    autoPrToken: '',
     token: '',
     log,
     fetch: async () => { called++; return new Response('{}'); },
@@ -138,6 +141,8 @@ test('没有 token：一个请求都不发', async () => {
 test('worker 不是 https → 拒', async () => {
   const log = fakeLog();
   const rc = await main(['--worker', 'http://w', '--branch', 'index/rebuild-1', '--base-sha', 'f'.repeat(40), '--root', repoFixture()], {
+    env: {},
+    autoPrToken: '',
     token: 't', log, fetch: async () => new Response('{}'),
   });
   assert.equal(rc, 1);
@@ -153,6 +158,8 @@ test('happy path：带上 x-rebuild-token，路径拼的是 /rebuild-index', asy
   const log = fakeLog();
   let pr = '';
   const rc = await main(['--worker', 'https://w.example/', '--branch', 'index/rebuild-9', '--base-sha', 'f'.repeat(40), '--root', dir, '--out-file', outFile], {
+    env: {},
+    autoPrToken: '',
     token: 'tok123',
     log,
     onPr: (p) => { pr = p; },
@@ -177,12 +184,36 @@ test('Worker 说不行 → 退出码 1，且把 status 带出来', async () => {
   fs.writeFileSync(path.join(dir, INDEX_FILE), '{}\n');
   const log = fakeLog();
   const rc = await main(['--worker', 'https://w', '--branch', 'index/rebuild-9', '--base-sha', 'f'.repeat(40), '--root', dir], {
+    env: {},
+    autoPrToken: '',
     token: 't',
     log,
     fetch: async () => new Response(JSON.stringify({ ok: false, status: 'unauthorized', error: 'token 不对' }), { status: 200 }),
   });
   assert.equal(rc, 1);
   assert.match(log.err.join('\n'), /unauthorized/);
+});
+
+test('PAT 通道：无 --worker、配 AUTO_PR_TOKEN 时直连 api.github.com 开 PR，不碰 /rebuild-index', async () => {
+  const dir = repoFixture();
+  fs.rmSync(path.join(dir, 'pending/mod_a/1.json'));
+  fs.writeFileSync(path.join(dir, INDEX_FILE), '{"modules":[{"id":"mod_a"}]}\n');
+  const outFile = path.join(dir, 'pr-url.txt');
+  const gh = createGitHubMock(happyPathHandler());
+  const log = fakeLog();
+  let pr = '';
+  const rc = await main(['--branch', 'index/rebuild-9', '--base-sha', 'f'.repeat(40), '--root', dir, '--out-file', outFile], {
+    env: { AUTO_PR_TOKEN: 'pat-1', GITHUB_REPOSITORY: 'o/r' },
+    autoPrToken: 'pat-1',
+    log,
+    onPr: (p) => { pr = p; },
+    fetch: gh.fetchImpl,
+  });
+  assert.equal(rc, 0, log.out.join('\n') + log.err.join('\n'));
+  assert.ok(gh.calls.some((c) => c.method === 'POST' && c.path === '/repos/o/r/pulls'), '应直接调 GitHub API 建 PR');
+  assert.ok(!gh.calls.some((c) => c.url.includes('/rebuild-index')), 'PAT 模式不得调用 Worker 兜底端点');
+  assert.equal(pr, 'https://github.com/o/r/pull/7');
+  assert.equal(fs.readFileSync(outFile, 'utf8').trim(), 'https://github.com/o/r/pull/7');
 });
 
 test('--dry-run 不发请求（用来在本地看改动集）', async () => {
@@ -192,6 +223,8 @@ test('--dry-run 不发请求（用来在本地看改动集）', async () => {
   let called = 0;
   const log = fakeLog();
   const rc = await main(['--worker', 'https://w', '--branch', 'index/rebuild-9', '--base-sha', 'f'.repeat(40), '--root', dir, '--dry-run'], {
+    env: {},
+    autoPrToken: '',
     token: 't',
     log,
     fetch: async () => { called++; return new Response('{}'); },

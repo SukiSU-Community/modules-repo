@@ -635,18 +635,25 @@ test('ai_status 不许再被说成「由 CI 回填」：回执与 PR 锚点都�
   assert.equal(lines.filter((l) => l.includes("ai_status: 'unknown',")).length, 2);
 });
 
-test('index.yml 不开 PR 也不推 main：改动交给 App，自己只等绿并合并', () => {
+test('index.yml 不开 PR 也不推 main：AUTO_PR_TOKEN 直开优先、Worker 显式兜底，自己只等绿并合并', () => {
   const yml = fs.readFileSync(WF_INDEX, 'utf8');
   // 注释里必须能写「为什么不用 gh pr create / 不 git push」，所以「不许出现」那两条
   // 只比可执行行 —— 上一轮就有人为了过测试把解释删掉，那是反方向的损失。
   const code = yml.split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join('\n');
   // 两条都是实测撞上的：org 禁止 Actions 创建/批准 PR（gh pr create 直接失败），
-  // 而 bot 写的提交不触发 pull_request 检查（索引 PR 会卡在"永远没有 approve"）。
-  assert.doesNotMatch(code, /gh pr create/, 'Actions 开不出 PR，写了只会得到一个红');
+  // 而 GITHUB_TOKEN 写的提交不触发 pull_request 检查（索引 PR 会卡在"永远没有 approve"）。
+  assert.doesNotMatch(code, /gh pr create/, 'Actions 自带 token 开不出 PR，写了只会得到一个红');
   assert.doesNotMatch(code, /git push/, '出现任何 push 就等于宣布「机器人有后门」，而事实是它没有');
-  assert.match(yml, /open-index-pr\.mjs/, '开 PR 必须交给 Worker 的 App 身份');
-  assert.match(yml, /SUBMIT_WORKER_URL/, 'Worker 地址来自仓库变量，不写死在 YAML 里');
-  assert.match(yml, /REBUILD_TOKEN:\s*\$\{\{ secrets\.REBUILD_TOKEN \}\}/, '密钥走 env，不进命令行');
+  assert.match(yml, /open-index-pr\.mjs/, '开 PR 必须走 open-index-pr.mjs（PAT 直开或 Worker 兜底）');
+  // 首选通道：AUTO_PR_TOKEN（fine-grained PAT），密钥走 env 不进命令行。
+  assert.match(yml, /AUTO_PR_TOKEN:\s*\$\{\{ secrets\.AUTO_PR_TOKEN \}\}/, 'AUTO_PR_TOKEN 必须从 secrets 注入');
+  // 兜底通道在 Worker 端点下线前必须保留：地址走仓库变量，REBUILD_TOKEN 走 secrets。
+  assert.match(yml, /SUBMIT_WORKER_URL/, 'Worker 兜底地址来自仓库变量，不写死在 YAML 里');
+  assert.match(yml, /REBUILD_TOKEN:\s*\$\{\{ secrets\.REBUILD_TOKEN \}\}/, '兜底密钥走 env，不进命令行');
+  // 守卫必须允许「PAT 或 Worker」二选一，不能在只配 PAT 时被旧的 WORKER_URL 检查挡住。
+  assert.match(code, /\[\s*-z\s*"\$\{AUTO_PR_TOKEN:-\}"\s*\]/, '守卫先判断 AUTO_PR_TOKEN 是否为空');
+  assert.match(code, /WORKER_URL:-\}/, '守卫保留 Worker 地址兜底判断');
+  assert.match(code, /REBUILD_TOKEN:-\}/, '守卫保留 REBUILD_TOKEN 兜底判断');
   assert.match(yml, /gh pr checks[^\n]*--watch/, '合并前必须等 required check 出结果');
   // 合并本身不在这条 workflow 里：它的 run 不是那条 PR 的 pull_request 上下文，
   // org 那道开关会让 mergePullRequest 直接 403（实测 run 38069741398）。见 audit.yml 的 merge-index。

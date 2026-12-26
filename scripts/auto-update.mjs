@@ -3,12 +3,13 @@
  * auto-update.mjs
  *
  * 每日自动更新：找出索引里「仓库已验/有 updateJson」的模块的新版本，把包落到索引仓的
- * `assets-v1` Release，然后通过 Worker 的 `POST /auto/pr` 一次性提一个 PR。
+ * `assets-v1` Release，然后一次性开一个 PR（默认 `AUTO_PR_TOKEN` 经 lib/open-pr.mjs 直开；
+ * 未配置时显式回退 Worker `POST /auto/pr`，见 openAutoUpdatePr）。
  *
  * 为什么要「一次性提一个 PR」而不是每个模块一个：
  *   - `json/repo-state.json` 是**全局**状态文件，两个 PR 同时改它必冲突；
- *   - Worker 的 `/auto/pr` 一次最多收 21 个文件（20 个 pending + 1 个 state），正好对得上
- *     一次最多 20 个模块的设计；
+ *   - PR 文件数上限 21 个（20 个 pending + 1 个 state），PAT 通道与 Worker 兜底共用同一套
+ *     checkAutoPrFiles 预检，正好对得上一次最多 20 个模块的设计；
  *   - 一次 PR 只等一次 `approve`，索引链路的开销是常数而不是随模块数增长。
  *
  * 两条发现路径：
@@ -44,12 +45,13 @@ import { inspectModuleZip } from './lib/zip.mjs';
 import {
   GITHUB_UPLOADS, githubGetJson, githubHeaders, parseRepoUrl, repoApiUrl,
 } from './lib/github.mjs';
-import { AUTO_PR_STATE_PATH, postAutoPr } from './lib/auto-pr.mjs';
+import { AUTO_PR_STATE_PATH } from './lib/auto-pr.mjs';
+import { openAutoUpdatePr } from './lib/open-pr.mjs';
 import {
   REPO_ROOT, cleanStateEntry, emptyState, finalizeState, verifyReposCore,
 } from './verify-repos.mjs';
 
-/** 一次最多提交多少个模块（20 个 pending + 1 个 state = /auto/pr 的 21 文件上限）。 */
+/** 一次最多提交多少个模块（20 个 pending + 1 个 state = 开 PR 的 21 文件上限）。 */
 export const MAX_MODULES_PER_RUN = 20;
 /** `/releases` 只取最近的 30 个：更早的 Release 不可能承载「新版本」。 */
 export const REPO_LIST_LIMIT = 30;
@@ -704,7 +706,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   const index = deps.index || readIndex(indexFile);
   const previousState = deps.previousState || readPreviousState(stateFile);
   const http = deps.http || createSafeHttp();
-  const autoPr = deps.autoPr || postAutoPr;
+  // 默认实现：AUTO_PR_TOKEN 走 PAT 直开 PR；未配置时在 open-pr.mjs 内显式回退 Worker /auto/pr。
+  // deps.autoPr 是测试注入缝（mock 掉整条开 PR 链路），生产代码不传。
+  const autoPr = deps.autoPr || openAutoUpdatePr;
 
   const assetsRepo = deps.assetsRepo || parseAssetsRepo(env);
   if (!assetsRepo) {
@@ -868,12 +872,16 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     };
   }
 
-  const workerBase = env.WORKER_BASE || env.SUBMIT_WORKER_URL || '';
-  const autoKey = env.AUTO_PR_KEY || '';
   const pr = await autoPr({
     http,
-    workerBase,
-    autoKey,
+    env,
+    owner: assetsRepo.owner,
+    repo: assetsRepo.repo,
+    now,
+    // 以下三项同时显式传入，便于自定义 env/deps 的调用方与测试；默认实现也会从 env 读。
+    autoPrToken: env.AUTO_PR_TOKEN || '',
+    workerBase: env.WORKER_BASE || env.SUBMIT_WORKER_URL || '',
+    autoKey: env.AUTO_PR_KEY || '',
     title: `chore(auto): 自动更新 ${submitted.length} 个模块（${formatTimestamp(nowMs)}）`,
     body: markdown,
     files,

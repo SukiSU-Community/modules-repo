@@ -2,24 +2,29 @@
 /**
  * open-index-pr.mjs
  *
- * 把「工作树里已经算好的索引改动」交给 Worker，让它用 GitHub App 的身份开成索引 PR。
+ * 把「工作树里已经算好的索引改动」开成索引 PR。
  *
- * 为什么要绕 Worker 一手（而不是在这里 git push + gh pr create）：
- *   1. org `SukiSU-Community` 禁止 GitHub Actions 创建/批准 PR —— `gh pr create` 直接失败，
- *      仓库级那个同名开关 PATCH 返回 409「organization does not allow」；
- *   2. **机器人写的提交不触发 pull_request 检查**：实测 Actions 推上来的索引分支开成 PR 后
- *      `no checks reported`，而人工补一个自己名下的提交后检查立刻跑起来。
- *   App 名下的提交两个问题都没有（投稿 PR #4 就是它开的，`audit`/`derive`/`approve` 照常跑）。
- *   于是分工变成：Actions 盖章 + 算索引 + 校验 + 等绿 + 合并，App 只负责「写分支、开 PR」。
+ * 两条写分支通道（计划 §14.1 C2/C3，PAT 优先、Worker 显式兜底）：
+ *   1. 【默认，推荐】AUTO_PR_TOKEN：fine-grained PAT（modules-repo 的 Contents +
+ *      Pull requests 读写），由 scripts/lib/open-pr.mjs 走 Git Data API 原子提交并开 PR。
+ *      为什么不用 Actions 自带 GITHUB_TOKEN：org 禁止它创建 PR（409 organization does not
+ *      allow），且 GITHUB_TOKEN 推的提交不触发 pull_request checks；PAT 开出的 PR 与普通
+ *      用户 PR 一样会跑 audit.yml。
+ *   2. 【兜底】未配 AUTO_PR_TOKEN 时，POST Worker `/rebuild-index`（x-rebuild-token，
+ *      密钥 REBUILD_TOKEN），由 Worker 的 GitHub App 写分支开 PR。端点下线前一直保留。
  *
- * 这个脚本只做一件事：**从 git 里取改动集**，自检形状后 POST。
- * 它不直接碰 GitHub（App 凭据不在它手里），也不改工作树。
+ * 这个脚本只做一件事：**从 git 里取改动集**，自检形状后交给上述通道。
+ * 它不改工作树（--dry-run 只打印改动集）。
  *
  * 用法：
- *   node scripts/open-index-pr.mjs --worker <https url> --branch index/rebuild-<runId> \
- *        --base-sha <main 上的提交> [--root <仓库目录>] [--title ...] [--body ...] [--dry-run]
+ *   # PAT 直开（workflow 默认，无需 --worker）：
+ *   node scripts/open-index-pr.mjs --branch index/rebuild-<runId> \
+ *        --base-sha <main 上的提交> [--root <仓库目录>] [--repo owner/repo] \
+ *        [--title ...] [--body ...] [--out-file ...] [--dry-run]
+ *   # Worker 兜底（显式 --worker，且配 REBUILD_TOKEN）：
+ *   node scripts/open-index-pr.mjs --worker <https url> ...
  *
- * 密钥从环境变量 REBUILD_TOKEN 读（Actions secret），**绝不进命令行** ——
+ * 密钥只从环境变量读（AUTO_PR_TOKEN / REBUILD_TOKEN，Actions secret），**绝不进命令行** ——
  * 命令行参数会出现在 runner 的进程列表和日志回显里。
  *
  * 退出码：0 = PR 已就绪（新开或复用），1 = 没做成（原因打在 stderr）。
@@ -32,6 +37,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 import { PENDING_PATH_RE } from './lib/pending-path.mjs';
+import { openIndexPr, parseRepoSlug } from './lib/open-pr.mjs';
 
 export const INDEX_FILE = 'json/modules.json';
 export const PENDING_DIR = 'pending';
@@ -114,6 +120,7 @@ export function parseArgs(argv) {
     else if (a === '--branch') opts.branch = next();
     else if (a === '--base-sha') opts.baseSha = next();
     else if (a === '--root') opts.root = next();
+    else if (a === '--repo') opts.repo = next();
     else if (a === '--title') opts.title = next();
     else if (a === '--body') opts.body = next();
     else if (a === '--out-file') opts.outFile = next();
@@ -127,14 +134,27 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   const opts = parseArgs(argv);
   const log = deps.log || console;
   const fetchImpl = deps.fetch || ((u, init) => globalThis.fetch(u, init));
+  const env = deps.env || process.env;
 
-  const token = deps.token !== undefined ? deps.token : process.env.REBUILD_TOKEN;
-  if (!token) {
-    log.error('[open-index-pr] 没有 REBUILD_TOKEN 环境变量：宁可不发，也不发一个不带鉴权的写仓库请求');
+  // 两条通道的凭据分别解析（deps 注入优先，便于测试；生产从 Actions env 读）。
+  const autoPrToken = deps.autoPrToken !== undefined
+    ? String(deps.autoPrToken)
+    : String(env.AUTO_PR_TOKEN || '');
+  // deps.token 是旧测试/旧调用方使用的 Worker token 别名（= REBUILD_TOKEN），保留。
+  const workerToken = deps.token !== undefined
+    ? String(deps.token)
+    : String(env.REBUILD_TOKEN || '');
+  const workerBase = opts.worker || env.WORKER_URL || env.SUBMIT_WORKER_URL || '';
+  const hasPat = Boolean(autoPrToken.trim());
+  const hasWorker = Boolean(String(workerBase).trim()) && Boolean(workerToken.trim());
+
+  if (!hasPat && !hasWorker) {
+    log.error('[open-index-pr] 没有可用的开 PR 通道：请配置 AUTO_PR_TOKEN（fine-grained PAT，modules-repo 的 Contents + Pull requests 读写）；或配置 REBUILD_TOKEN 并通过 --worker / WORKER_URL 指定 https 的 Worker 地址，走 /rebuild-index 兜底。');
     return 1;
   }
-  if (!opts.worker || !/^https:\/\//i.test(String(opts.worker))) {
-    log.error('[open-index-pr] --worker 必须是一个 https 地址');
+  // 只有 Worker 兜底通道才要求 https；PAT 通道直连 api.github.com，不需要 --worker。
+  if (!hasPat && !/^https:\/\//i.test(String(workerBase))) {
+    log.error('[open-index-pr] Worker 兜底地址必须是一个 https URL（--worker 或 WORKER_URL/SUBMIT_WORKER_URL）');
     return 1;
   }
 
@@ -161,28 +181,50 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     return 0;
   }
 
-  let res;
+  // PAT 通道需要 owner/repo：--repo 优先，其次 GITHUB_REPOSITORY / ASSETS_REPO。
+  let owner = '';
+  let repo = '';
+  if (hasPat) {
+    const slug = opts.repo
+      ? parseRepoSlug({ GITHUB_REPOSITORY: opts.repo })
+      : parseRepoSlug(env);
+    if (!slug) {
+      log.error('[open-index-pr] PAT 直开需要 owner/repo：请传 --repo owner/repo，或设置 GITHUB_REPOSITORY=owner/repo');
+      return 1;
+    }
+    owner = slug.owner;
+    repo = slug.repo;
+  }
+
+  let result;
   try {
-    res = await fetchImpl(String(opts.worker).replace(/\/$/, '') + '/rebuild-index', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-rebuild-token': token },
-      body: JSON.stringify(payload),
+    result = await openIndexPr({
+      fetchImpl,
+      env,
+      autoPrToken,
+      rebuildToken: workerToken,
+      workerBase,
+      owner,
+      repo,
+      base: env.BASE_BRANCH || 'main',
+      branch: payload.branch,
+      baseSha: payload.base_sha,
+      title: payload.title,
+      body: payload.body,
+      files: payload.files,
+      log: (msg) => log.log(msg),
     });
   } catch (e) {
-    log.error(`[open-index-pr] 请求没发出去：${e.message}（索引不会更新，main 上的 pending 仍在等下一次）`);
+    log.error(`[open-index-pr] ${e.message}`);
     return 1;
   }
-  let json;
-  try { json = await res.json(); } catch { json = { ok: false, status: 'http_' + res.status }; }
-  if (!json || !json.ok) {
-    log.error(`[open-index-pr] Worker 拒绝：status=${(json && json.status) || '?'} ${(json && json.error) || ''}（HTTP ${res.status}）`);
-    return 1;
-  }
-  log.log(`[open-index-pr] 索引 PR ${json.status === 'exists' ? '已存在，复用' : '已创建'}：${json.pr}`);
-  if (deps.onPr) deps.onPr(json.pr);
+
+  const prUrl = result.prUrl;
+  log.log(`[open-index-pr] 索引 PR ${result.status === 'exists' ? '已存在，复用' : '已创建'}（通道：${result.transport}）：${prUrl}`);
+  if (deps.onPr) deps.onPr(prUrl);
   // 写文件而不是只打日志：workflow 下一步要拿这个号去 `gh pr checks --watch`，
   // 从 stdout 里 sed 出来是最先坏掉的那种耦合。
-  if (opts.outFile) fs.writeFileSync(opts.outFile, String(json.pr) + '\n');
+  if (opts.outFile) fs.writeFileSync(opts.outFile, String(prUrl) + '\n');
   return 0;
 }
 

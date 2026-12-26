@@ -24,7 +24,7 @@
  * 单独运行（人工排查 / 手动补一轮）：
  *   node scripts/verify-repos.mjs --dry-run          # 只打印结论，不写文件、不开 PR
  *   node scripts/verify-repos.mjs --no-pr            # 写 json/repo-state.json，不开 PR
- *   node scripts/verify-repos.mjs                    # 有变化就通过 /auto/pr 开 PR
+ *   node scripts/verify-repos.mjs                    # 有变化就开 PR（AUTO_PR_TOKEN 直开，缺省回退 Worker /auto/pr）
  *
  * 只用 node: 内置模块（本仓库硬性约束）。
  */
@@ -36,7 +36,8 @@ import { fileURLToPath } from 'node:url';
 
 import { createSafeHttp, MAX_JSON_BYTES } from './lib/http-safe.mjs';
 import { githubGetJson, parseRepoUrl, rawFileUrl, repoApiUrl } from './lib/github.mjs';
-import { AUTO_PR_STATE_PATH, postAutoPr } from './lib/auto-pr.mjs';
+import { AUTO_PR_STATE_PATH } from './lib/auto-pr.mjs';
+import { openAutoUpdatePr, parseRepoSlug } from './lib/open-pr.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..');
@@ -478,12 +479,18 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     return { changed: true, prUrl: null, markdown, state };
   }
 
-  const workerBase = env.WORKER_BASE || env.SUBMIT_WORKER_URL || '';
-  const autoKey = env.AUTO_PR_KEY || '';
-  const pr = await postAutoPr({
+  // AUTO_PR_TOKEN 直开 PR（PAT 分支需要 owner/repo；Worker 兜底分支用不到，
+  // 所以 slug 缺失时不提前报错，由 openAutoUpdatePr 按所选通道决定是否需要）。
+  const slug = parseRepoSlug(env);
+  const pr = await openAutoUpdatePr({
     http,
-    workerBase,
-    autoKey,
+    env,
+    owner: slug?.owner,
+    repo: slug?.repo,
+    now,
+    autoPrToken: env.AUTO_PR_TOKEN || '',
+    workerBase: env.WORKER_BASE || env.SUBMIT_WORKER_URL || '',
+    autoKey: env.AUTO_PR_KEY || '',
     title: `chore(auto): 复验源码仓库状态（${changes.length} 项变化）`,
     body: `${markdown}\n本 PR 由 \`scripts/verify-repos.mjs\` 生成；状态文件是索引的输入，合并后由 \`Rebuild Index From Main\` 消费。\n`,
     files: [{ path: AUTO_PR_STATE_PATH, content }],

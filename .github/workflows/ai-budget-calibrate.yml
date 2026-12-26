@@ -71,19 +71,37 @@ jobs:
         with:
           node-version: '22'
 
-      # 审核引擎在私有 modules-backend，公开仓不再保存 audit/。
+      # 审核引擎由 modules-backend 的 sync-audit-bundle.yml 同步到本仓受保护的
+      # audit-bundle 分支（计划 §14.1 C1），不再走 Worker /audit-bundle。
       # 标定必须用与线上同一份 scan.mjs / ai-review.mjs / calibration-*.mjs。
-      - name: 拉取私有审核引擎
+      - name: 从 audit-bundle 分支取私有审核引擎
         env:
-          WORKER_BASE: ${{ vars.WORKER_BASE || 'https://sukisu-module-submit.lyfsearch.workers.dev' }}
-          AUDIT_BUNDLE_TOKEN: ${{ secrets.REBUILD_TOKEN }}
+          AUDIT_BUNDLE_BRANCH: audit-bundle
         run: |
           set -euo pipefail
-          [ -n "${AUDIT_BUNDLE_TOKEN:-}" ] || { echo "::error::缺少 REBUILD_TOKEN，无法拉取私有审核引擎。"; exit 1; }
-          curl --fail --silent --show-error --retry 3 --retry-delay 2 \
-            -H "x-audit-token: ${AUDIT_BUNDLE_TOKEN}" \
-            "${WORKER_BASE%/}/audit-bundle" -o audit-bundle.json
-          node scripts/apply-audit-bundle.mjs audit-bundle.json .
+
+          git fetch --no-tags --depth=1 origin \
+            "+refs/heads/${AUDIT_BUNDLE_BRANCH}:refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}"
+
+          if ! git rev-parse --verify --quiet \
+              "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}^{commit}" >/dev/null; then
+            echo "::error::远端不存在 ${AUDIT_BUNDLE_BRANCH} 分支：先在 modules-backend 手动触发 sync-audit-bundle.yml。"
+            exit 1
+          fi
+          BUNDLE_SHA="$(git rev-parse "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}")"
+          REMOTE_SHA="$(git ls-remote --heads origin "${AUDIT_BUNDLE_BRANCH}" | awk '{print $1}')"
+          if [ -z "${REMOTE_SHA:-}" ] || [ "$REMOTE_SHA" != "$BUNDLE_SHA" ]; then
+            echo "::error::audit-bundle 引用与远端 tip 不一致（local=${BUNDLE_SHA:0:12} remote=${REMOTE_SHA:-空}）。"
+            exit 1
+          fi
+
+          rm -rf audit audit-bundle.manifest
+          git archive --format=tar \
+            "refs/remotes/origin/${AUDIT_BUNDLE_BRANCH}" audit audit-bundle.manifest \
+            | tar -x -C "$GITHUB_WORKSPACE"
+
+          node scripts/verify-audit-manifest.mjs audit-bundle.manifest "$GITHUB_WORKSPACE"
+
           test -f audit/scan.mjs
           test -f audit/ai-review.mjs
           test -f audit/calibration-probe.mjs
