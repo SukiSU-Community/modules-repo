@@ -271,6 +271,74 @@ test('openPullRequest：缺 token / 缺 owner-repo / 非法路径 / 空 files �
   assert.equal(gh.calls.length, 0, '参数校验失败时一个请求都不该发');
 });
 
+test('openPullRequest：本 run 新建分支后首次 PATCH 遇 non-ff → 必须基于重读的新 tip 重建后重试成功', async () => {
+  // 复现审查遗留 P3：分支初始 404，POST /git/refs 创建成功后客户端 branchExists 仍为 false；
+  // 若首次 PATCH 被并发推进打成 422 non-ff，旧代码重读了 currentTip 却在重试时仍用 parentSha，
+  // 第二次提交建在陈旧基线上、PATCH 再次 non-ff 后抛错。
+  const gh = createGitHubMock(happyPathHandler({
+    nonFfOnce: true,
+    advancedTip: 'tip-advanced',
+  }));
+  const logs = [];
+  const r = await openPullRequest({
+    fetchImpl: gh.fetchImpl,
+    token: 'p',
+    owner: 'o',
+    repo: 'r',
+    branch: 'auto/202612260330-ab12cd34',
+    title: 't',
+    body: 'b',
+    files: [{ path: STATE_FILE, content: '{}' }],
+    log: (m) => logs.push(m),
+  });
+
+  assert.equal(r.ok, true);
+  assert.equal(r.status, 'created');
+
+  const patches = gh.calls.filter((c) => c.method === 'PATCH' && /\/git\/refs\/heads\//.test(c.path));
+  assert.equal(patches.length, 2, '首次 non-ff 后应重试一次，共两次 PATCH');
+  assert.equal(patches[0].body.force, false);
+
+  // 两次提交的 parent：第一次建在基线 main-tip（建分支时的 parentSha）；
+  // 重试必须建在并发推进后重读的 tip-advanced 上，而不是再用 main-tip。
+  const commits = gh.calls.filter((c) => c.method === 'POST' && c.path.endsWith('/git/commits'));
+  assert.equal(commits.length, 2);
+  assert.equal(commits[0].body.parents[0], 'main-tip');
+  assert.equal(commits[1].body.parents[0], 'tip-advanced',
+    'non-ff 重试必须基于新 tip 重建（旧代码此处仍是 main-tip）');
+
+  // 每次提交前都要读对应 tip 的 commit/tree：第二次读的是新 tip。
+  const commitGets = gh.calls
+    .filter((c) => c.method === 'GET' && /\/git\/commits\//.test(c.path))
+    .map((c) => c.path.split('/').pop());
+  assert.deepEqual(commitGets, ['main-tip', 'tip-advanced']);
+
+  assert.ok(logs.some((m) => /基于新 tip 重建/.test(m)), '应打印重建重试日志');
+});
+
+test('openPullRequest：分支本就存在时 non-ff 重试同样基于重读的新 tip（既有路径不回归）', async () => {
+  const gh = createGitHubMock(happyPathHandler({
+    branchExists: true,
+    existingTip: 'tip-old',
+    nonFfOnce: true,
+    advancedTip: 'tip-advanced',
+  }));
+  const r = await openPullRequest({
+    fetchImpl: gh.fetchImpl,
+    token: 'p',
+    owner: 'o',
+    repo: 'r',
+    branch: 'auto/x-1',
+    title: 't',
+    body: 'b',
+    files: [{ path: STATE_FILE, content: '{}' }],
+    log: () => {},
+  });
+  assert.equal(r.status, 'created');
+  const commits = gh.calls.filter((c) => c.method === 'POST' && c.path.endsWith('/git/commits'));
+  assert.deepEqual(commits.map((c) => c.body.parents[0]), ['tip-old', 'tip-advanced']);
+});
+
 test('openPullRequest：标签失败只告警，不影响 PR 成功', async () => {
   const gh = createGitHubMock(happyPathHandler({ labelStatus: 422 }));
   const logs = [];

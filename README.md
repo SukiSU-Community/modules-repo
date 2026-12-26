@@ -992,7 +992,9 @@ modules-backend，公开仓不保存。2026-12-26 起，取码链路从 Worker `
 1. modules-backend 的 `.github/workflows/sync-audit-bundle.yml` 在 main 的 `audit/**` 变更时
    （也可手动 `workflow_dispatch`），用 `AUDIT_SYNC_TOKEN` 把 `audit/` 整棵快照推到本仓独立分支
    `audit-bundle`，并在分支根写 `audit-bundle.manifest`（每个文件的路径、sha256、git 模式
-   `100644/100755`，按路径排序）。
+   `100644/100755`，按路径排序）。生成新清单时会与旧清单按「除 `generatedAt` 外全部字段」比较，
+   内容未变则原样保留旧清单（字节不写、不刷新 `generatedAt`），让提交步的「无变化跳过推送」真正生效；
+   `audit/**`、来源字段或格式变化时才重写并刷新时间戳。
 2. 本仓 `audit.yml` / `ai-budget-calibrate.yml` 不再请求 Worker，而是：
    - `git fetch origin +refs/heads/audit-bundle:refs/remotes/origin/audit-bundle`；
    - 确认该引用存在，并用 `git ls-remote` 比对远端当前 tip；

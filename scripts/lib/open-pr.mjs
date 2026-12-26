@@ -255,6 +255,12 @@ export async function openPullRequest(opts = {}) {
       if (!currentTip) throw githubError(`分支 ${branch} 已存在但读不到 tip`, again);
     } else if (createRes.status >= 400) {
       throw githubError(`创建分支 ${branch}`, createRes);
+    } else {
+      // 创建成功（2xx）：远端 ref 已存在且指向 parentSha。必须同步 branchExists/currentTip，
+      // 否则下面 non-ff 重试时 `branchExists ? currentTip : parentSha` 仍走 parentSha 旧基线，
+      // 并发推进后第二次 PATCH 会再次 non-fast-forward（重试等于没重建）。
+      branchExists = true;
+      currentTip = parentSha;
     }
   }
 
@@ -318,6 +324,9 @@ export async function openPullRequest(opts = {}) {
     const tipRes = await api.request('GET', refPath);
     currentTip = String(tipRes.json?.object?.sha || '');
     if (!currentTip) throw githubError(`并发更新后重读分支 ${branch} tip 失败`, tipRes);
+    // 能收到 non-ff 的 422，说明 ref 在远端必然存在（PATCH 目标不是 404）。显式置真，
+    // 保证「本 run 新建分支 + 创建成功」这条路径下，重试也用刚重读的 currentTip 重建。
+    branchExists = true;
     log(`分支 ${branch} 被并发推进，基于新 tip 重建提交后重试一次。`);
   }
 

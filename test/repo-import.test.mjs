@@ -655,7 +655,20 @@ test('notifyWorker：成功返回 Worker 的 ok/pr，带密钥头与正确 body'
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].url, 'https://w.example/repo-import/complete');
   assert.equal(h.requests[0].init.headers['x-repo-import-key'], 'k');
-  assert.deepEqual(h.requests[0].body, { ticket: TICKET, ok: true, assetId: 8888 });
+  // 新字段 uploadedAssetId 为主；过渡期镜像旧 assetId，兼容未升级的 Worker。
+  assert.deepEqual(h.requests[0].body, {
+    ticket: TICKET, ok: true, uploadedAssetId: 8888, assetId: 8888,
+  });
+});
+
+test('notifyWorker：ok:false 也带 uploadedAssetId（失败清理 id 以新字段为主）', async () => {
+  const h = workerFetch(() => jsonResponse({ ok: false, error: 'PR 失败' }));
+  await notifyWorker(TICKET, false, 4242, 'PR 失败', {
+    fetchImpl: h.fetchImpl, workerBase: 'https://w.example', hookKey: 'k', sleep: async () => {},
+  });
+  assert.deepEqual(h.requests[0].body, {
+    ticket: TICKET, ok: false, uploadedAssetId: 4242, assetId: 4242, error: 'PR 失败',
+  });
 });
 
 test('notifyWorker：HTTP 200 + ok:false 是业务失败，不重试', async () => {
@@ -945,7 +958,7 @@ test('主流程 archive 成功：校验→上传→Worker ok→done+PR', async (
     PAYLOAD_JSON: JSON.stringify({
       v: 1, ticket: TICKET, mode: 'archive', repo: 'owner/repo',
       releaseId: 77, releaseTag: 'assets-v1', assetName: `${sha}.zip`,
-      sha256: sha, size: zip.length, assetId: 1001,
+      sha256: sha, size: zip.length, upstreamAssetId: 1001,
     }),
   });
   const { last, requests } = await runMain(env, harness);
@@ -961,7 +974,79 @@ test('主流程 archive 成功：校验→上传→Worker ok→done+PR', async (
 
   const notifyReq = requests.find((r) => r.url.includes('/repo-import/complete'));
   assert.equal(notifyReq.method, 'POST');
-  assert.deepEqual(JSON.parse(notifyReq.body), { ticket: TICKET, ok: true, assetId: 8888 });
+  assert.deepEqual(JSON.parse(notifyReq.body), {
+    ticket: TICKET, ok: true, uploadedAssetId: 8888, assetId: 8888,
+  });
+});
+
+test('主流程 archive 兼容旧 Worker dispatch：upstreamAssetId 缺省时回退读 assetId', async () => {
+  const zip = validZip();
+  const sha = sha256Hex(zip);
+  const harness = createHarness({
+    assetBytes: new Map([[1001, zip]]),
+    upload: { status: 201, json: { id: 8888 } },
+    worker: { json: { ok: true, pr: 'https://github.com/SukiSU-Community/modules-repo/pull/9' } },
+  });
+  // 旧版 Worker 派发的 client_payload 只有双义字段 assetId（指上游资产 id）。
+  const env = makeEnv({
+    PAYLOAD_JSON: JSON.stringify({
+      v: 1, ticket: TICKET, mode: 'archive', repo: 'owner/repo',
+      releaseId: 77, releaseTag: 'assets-v1', assetName: `${sha}.zip`,
+      sha256: sha, size: zip.length, assetId: 1001,
+    }),
+  });
+  const { last, requests } = await runMain(env, harness);
+  assert.equal(last.state, 'done');
+  // 必须仍能按旧 assetId 定位并下载上游资产（/releases/assets/1001）。
+  assert.ok(
+    requests.some((r) => /\/releases\/assets\/1001$/.test(r.url)),
+    '旧 assetId 回退读取后应下载上游资产 1001',
+  );
+});
+
+test('主流程 archive 成功但 done 状态 push 持续失败：不反发 false 回调，兜底补写 done', async () => {
+  const zip = validZip();
+  const sha = sha256Hex(zip);
+  const harness = createHarness({
+    assetBytes: new Map([[1001, zip]]),
+    upload: { status: 201, json: { id: 8888 } },
+    worker: { json: { ok: true, pr: 'https://github.com/SukiSU-Community/modules-repo/pull/9' } },
+  });
+  const env = makeEnv({
+    PAYLOAD_JSON: JSON.stringify({
+      v: 1, ticket: TICKET, mode: 'archive', repo: 'owner/repo',
+      releaseId: 77, releaseTag: 'assets-v1', assetName: `${sha}.zip`,
+      sha256: sha, size: zip.length, upstreamAssetId: 1001,
+    }),
+  });
+  const baseGit = makeFakeGit();
+  let pushes = 0;
+  const failLaterPushes = (args, opts) => {
+    if (args[0] === 'push') {
+      pushes += 1;
+      if (pushes >= 2) throw new Error('transient push failure');
+    }
+    return baseGit.runGit(args, opts);
+  };
+  const code1 = await runRepoImport({
+    env, argv: [], fetchImpl: harness.fetchImpl, runGit: failLaterPushes,
+    sleep: async () => {}, now: () => FIXED_NOW,
+  });
+  assert.notEqual(code1, 0, 'done 写失败应非零退出以触发失败兜底');
+  const completeCalls1 = harness.requests.filter((r) => r.url.includes('/repo-import/complete'));
+  assert.equal(completeCalls1.length, 1, 'Worker 已 ok:true 后不能再发 ok:false');
+  assert.equal(JSON.parse(completeCalls1[0].body).ok, true);
+
+  const fallbackGit = makeFakeGit();
+  const code2 = await runRepoImport({
+    env, argv: ['--fail-fallback'], fetchImpl: harness.fetchImpl, runGit: fallbackGit.runGit,
+    sleep: async () => {}, now: () => FIXED_NOW,
+  });
+  assert.equal(code2, 0);
+  const last = fallbackGit.lastStatus();
+  assert.equal(last.state, 'done');
+  assert.deepEqual(last.result, { pr: 'https://github.com/SukiSU-Community/modules-repo/pull/9' });
+  assert.equal(harness.requests.filter((r) => r.url.includes('/repo-import/complete')).length, 1);
 });
 
 test('主流程 archive 字节变化（size 不符）：不上传，notify false 且 failed/asset_changed', async () => {
@@ -972,7 +1057,7 @@ test('主流程 archive 字节变化（size 不符）：不上传，notify false
     PAYLOAD_JSON: JSON.stringify({
       v: 1, ticket: TICKET, mode: 'archive', repo: 'owner/repo',
       releaseId: 77, releaseTag: 'assets-v1', assetName: `${sha}.zip`,
-      sha256: sha, size: zip.length + 1, assetId: 1001,
+      sha256: sha, size: zip.length + 1, upstreamAssetId: 1001,
     }),
   });
   const { last, requests } = await runMain(env, harness);
@@ -982,7 +1067,8 @@ test('主流程 archive 字节变化（size 不符）：不上传，notify false
   assert.equal(requests.some((r) => r.url.includes('uploads.github.com')), false);
   const notifyReq = requests.find((r) => r.url.includes('/repo-import/complete'));
   assert.deepEqual(JSON.parse(notifyReq.body), {
-    ticket: TICKET, ok: false, assetId: 0, error: '仓库里的包在提交期间发生了变化',
+    ticket: TICKET, ok: false, uploadedAssetId: 0, assetId: 0,
+    error: '仓库里的包在提交期间发生了变化',
   });
 });
 
@@ -997,13 +1083,19 @@ test('主流程 archive Worker 业务拒绝（ok:false）→ failed/worker_rejec
     PAYLOAD_JSON: JSON.stringify({
       v: 1, ticket: TICKET, mode: 'archive', repo: 'owner/repo',
       releaseId: 77, releaseTag: 'assets-v1', assetName: `${sha}.zip`,
-      sha256: sha, size: zip.length, assetId: 1001,
+      sha256: sha, size: zip.length, upstreamAssetId: 1001,
     }),
   });
-  const { last } = await runMain(env, harness);
+  const { last, requests } = await runMain(env, harness);
   assert.equal(last.state, 'failed');
   assert.equal(last.code, 'worker_rejected');
   assert.match(last.message, /合并冲突/);
+  // 开 PR 被拒时，Worker 靠同一回调里的 uploadedAssetId 清理已上传资产（旧字段镜像一并带上）。
+  const notifyReq = requests.find((r) => r.url.includes('/repo-import/complete'));
+  const body = JSON.parse(notifyReq.body);
+  assert.equal(body.ok, true, '传输层表示归档上传成功；Worker 业务结果在响应里');
+  assert.equal(body.uploadedAssetId, 8888);
+  assert.equal(body.assetId, 8888);
 });
 
 test('主流程 archive 回调网络失败（重试耗尽）→ failed/notify_failed', async () => {
@@ -1017,7 +1109,7 @@ test('主流程 archive 回调网络失败（重试耗尽）→ failed/notify_fa
     PAYLOAD_JSON: JSON.stringify({
       v: 1, ticket: TICKET, mode: 'archive', repo: 'owner/repo',
       releaseId: 77, releaseTag: 'assets-v1', assetName: `${sha}.zip`,
-      sha256: sha, size: zip.length, assetId: 1001,
+      sha256: sha, size: zip.length, upstreamAssetId: 1001,
     }),
   });
   const { last } = await runMain(env, harness);
@@ -1036,7 +1128,8 @@ test('主流程 --fail-fallback：notify false + 写 failed/action_failed', asyn
   assert.equal(last.message, '处理脚本异常，请稍后重试');
   const body = JSON.parse(requests.find((r) => r.url.includes('/complete')).body);
   assert.equal(body.ok, false);
-  assert.equal(body.assetId, 0);
+  assert.equal(body.uploadedAssetId, 0);
+  assert.equal(body.assetId, 0, '过渡期保留旧字段镜像');
   assert.equal(body.error, '处理脚本异常，请稍后重试');
   assert.ok(git.calls.some((c) => c.args[0] === 'push'));
 });
