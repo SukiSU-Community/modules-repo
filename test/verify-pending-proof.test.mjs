@@ -746,6 +746,59 @@ test('locate 的那条 diff 带 --no-renames —— 改名带编辑不许被折�
   assert.match(line[0], /"\$\{PENDING_DIR\}\/\*\*\/\*\.json"/, '路径白名单仍然由 PENDING_DIR 推导');
 });
 
+test('两个作者闸（repo-state / backfill）必须 --no-renames 且不得用 --diff-filter 滤掉删除', () => {
+  const wf = fs.readFileSync(WF, 'utf8');
+  for (const protectedPath of ['json/repo-state.json', 'json/auto-check-backfill.json']) {
+    const re = new RegExp(
+      `if git diff --name-only ([^\\n]*?) \\| grep -qx '${protectedPath.replace(/\./g, '\\.')}'; then`,
+    );
+    const m = wf.match(re);
+    assert.ok(m, `找不到 ${protectedPath} 的作者闸命令（改写 workflow 时同步这条测试）`);
+    assert.match(m[1], /--no-renames/,
+      `${protectedPath} 作者闸必须带 --no-renames：R100 改名移走时默认只打印新路径，grep 精确匹配旧路径会漏闸`);
+    assert.doesNotMatch(m[1], /--diff-filter/,
+      `${protectedPath} 作者闸不许带 --diff-filter（尤其 AM）：D（纯删除/改名移走的旧路径）会被过滤掉，作者闸被绕过；`
+      + '要拦的是「这个受保护路径出现在 diff 里」，任何状态（含 D/T）都该触发准入');
+  }
+});
+
+test('作者闸的 git 语义：改名移走（R100）与纯删除在 --no-renames 下都打印受保护路径，旧写法漏 R100', () => {
+  const dir = mk('vpp-actor-gate-');
+  try {
+    G(dir, 'init', '-q', '-b', 'main');
+    G(dir, 'config', 'user.name', 't');
+    G(dir, 'config', 'user.email', 't@example.invalid');
+    write(dir, 'json/repo-state.json', Array.from({ length: 200 }, (_, i) => `state${i}=v${i}`).join('\n'));
+    write(dir, 'json/auto-check-backfill.json', Array.from({ length: 200 }, (_, i) => `bf${i}=v${i}`).join('\n'));
+    G(dir, 'add', '-A');
+    G(dir, 'commit', '-qm', 'base');
+    G(dir, 'checkout', '-qb', 'feature/actor-gate');
+
+    // 攻击形状一：repo-state.json 纯改名移走（大文件保证 git 判 R100）。
+    G(dir, 'mv', 'json/repo-state.json', 'json/state-moved.json');
+    // 攻击形状二：backfill 表被纯删除。
+    G(dir, 'rm', '-q', 'json/auto-check-backfill.json');
+    G(dir, 'commit', '-qm', 'rename + delete');
+
+    const oldOut = G(dir, 'diff', '--name-only', 'main...HEAD');
+    const newOut = G(dir, 'diff', '--name-only', '--no-renames', 'main...HEAD');
+    const oldLines = oldOut.split('\n').filter(Boolean);
+    const newLines = newOut.split('\n').filter(Boolean);
+
+    // 哨兵：默认 rename 检测下 R100 只打印新路径，旧作者闸 grep 不到 repo-state.json。
+    assert.ok(oldLines.includes('json/state-moved.json'), oldOut);
+    assert.ok(!oldLines.includes('json/repo-state.json'),
+      '夹具自检：R100 下旧写法应漏掉旧路径；若这里成立说明 git 没认出 rename，测试失去意义');
+    // 修复后：--no-renames 拆成 D 旧路径 + A 新路径；纯删除也照常打印。
+    assert.ok(newLines.includes('json/repo-state.json'),
+      `--no-renames 必须让改名移走的旧路径（D）出现在输出里：\n${newOut}`);
+    assert.ok(newLines.includes('json/auto-check-backfill.json'),
+      `纯删除的受保护文件必须出现在输出里（不能加 --diff-filter=AM）：\n${newOut}`);
+  } finally {
+    rm(dir);
+  }
+});
+
 test('proof 步不再挂在 locate 的 found 上，并把「查哪些文件」交给脚本自己算', () => {
   const wf = fs.readFileSync(WF, 'utf8');
   const block = proofBlock(wf);

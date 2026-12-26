@@ -157,7 +157,12 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
-          if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qx 'json/repo-state.json'; then
+          # --no-renames 必需：默认 rename 检测会把「把 repo-state.json 改名移走（R100）」
+          # 折叠成只打印新路径，下面 grep 精确匹配旧路径就会漏闸；关闭后同一笔改动拆成
+          # 「删旧路径 D + 增新路径 A」，旧路径（含纯删除/改名移走）一定出现在输出里。
+          # 故意不加 --diff-filter=AM：AM 会把 D 过滤掉，纯删除或改名移走反而绕过作者闸
+          # （与下面 dispositions 台账闸「故意不加 --diff-filter」同一考虑，见 kind 步注释）。
+          if git diff --name-only --no-renames "origin/$BASE_REF...HEAD" | grep -qx 'json/repo-state.json'; then
             if [ -z "${PR_AUTHOR:-}" ]; then
               echo "::error::读不到这条 PR 的提交人（github.event.pull_request.user.login 为空）—— repo-state 准入判定 fail closed。"
               exit 1
@@ -192,7 +197,9 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
-          if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qx 'json/auto-check-backfill.json'; then
+          # 与上面 repo-state 作者闸同理：--no-renames 防止「改名移走 backfill 文件」被 R 折叠漏判；
+          # 不加 --diff-filter=AM，确保纯删除（D）也照样触发准入。
+          if git diff --name-only --no-renames "origin/$BASE_REF...HEAD" | grep -qx 'json/auto-check-backfill.json'; then
             if [ -z "${PR_AUTHOR:-}" ]; then
               echo "::error::读不到这条 PR 的提交人（github.event.pull_request.user.login 为空）—— 自动检查回填准入判定 fail closed。"
               exit 1

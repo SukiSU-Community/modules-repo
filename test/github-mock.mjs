@@ -36,13 +36,17 @@ export function createGitHubMock(handler) {
 
 /**
  * 能走完 openPullRequest 全流程的状态化路由。
- * @param {{branchExists?:boolean, prs?:any[], labelStatus?:number, existingTip?:string}} [opts]
+ * @param {{branchExists?:boolean, prs?:any[], labelStatus?:number, existingTip?:string, nonFfOnce?:boolean, advancedTip?:string}} [opts]
+ *   nonFfOnce=true 时，第一次 PATCH 分支 ref 返回 422 non-fast-forward，并把随后 GET ref
+ *   返回的 tip 切到 advancedTip（模拟分支在创建后被并发推进）；第二次 PATCH 起正常 200。
  */
 export function happyPathHandler(opts = {}) {
   const state = {
     branchExists: opts.branchExists ?? false,
     prs: opts.prs ?? [],
     labelStatus: opts.labelStatus ?? 200,
+    patchCalls: 0,
+    advanced: false,
   };
   return async (req) => {
     const { method, path, body } = req;
@@ -53,7 +57,10 @@ export function happyPathHandler(opts = {}) {
         return { status: 200, json: { object: { sha: 'main-tip' } } };
       }
       if (state.branchExists) {
-        return { status: 200, json: { object: { sha: opts.existingTip || 'tip1' } } };
+        const sha = state.advanced
+          ? (opts.advancedTip || 'tip-advanced')
+          : (opts.existingTip || 'tip1');
+        return { status: 200, json: { object: { sha } } };
       }
       return { status: 404, json: { message: 'Not Found' } };
     }
@@ -74,6 +81,11 @@ export function happyPathHandler(opts = {}) {
       return { status: 201, json: { sha: 'commit1' } };
     }
     if (method === 'PATCH' && /\/git\/refs\/heads\//.test(path)) {
+      state.patchCalls += 1;
+      if (opts.nonFfOnce && state.patchCalls === 1) {
+        state.advanced = true;
+        return { status: 422, json: { message: 'Update cannot be fast-forwarded' } };
+      }
       return { status: 200, json: { object: { sha: body.sha } } };
     }
     if (method === 'GET' && /\/pulls$/.test(path)) {

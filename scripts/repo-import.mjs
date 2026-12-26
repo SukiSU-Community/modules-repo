@@ -588,7 +588,7 @@ export async function uploadAsset(releaseIdOrOpts, maybeAssetName, maybeBuffer, 
  *
  * @returns {Promise<{ok:boolean, httpOk:boolean, status?:number, json?:object|null, error?:string}>}
  */
-export async function notifyWorker(ticket, ok, assetId = 0, error = '', opts = {}) {
+export async function notifyWorker(ticket, ok, uploadedAssetId = 0, error = '', opts = {}) {
   const workerBase = String(opts.workerBase || process.env.WORKER_BASE || DEFAULT_WORKER_BASE).replace(/\/+$/, '');
   const hookKey = opts.hookKey !== undefined ? opts.hookKey : process.env.REPO_IMPORT_HOOK_KEY || '';
   const fetchImpl = opts.fetchImpl || globalThis.fetch;
@@ -601,7 +601,11 @@ export async function notifyWorker(ticket, ok, assetId = 0, error = '', opts = {
     return { ok: false, httpOk: false, error: '未配置 REPO_IMPORT_HOOK_KEY，无法回调 Worker' };
   }
 
-  const body = { ticket, ok: ok === true, assetId: Number(assetId) || 0 };
+  // 字段双义拆分：uploadedAssetId 是「本次归档上传到 modules-repo 目标 Release 的资产 id」，
+  // Worker 仅在 ok:false 清理时读取。过渡期同时镜像旧字段 assetId，让尚未升级的 Worker 也能清理
+  // （新 Worker 以 uploadedAssetId 为准，并兼容只发 assetId 的旧 Actions）。
+  const uploadedId = Number(uploadedAssetId) || 0;
+  const body = { ticket, ok: ok === true, uploadedAssetId: uploadedId, assetId: uploadedId };
   if (ok !== true && error) body.error = String(error).slice(0, 500);
   const url = `${workerBase}/repo-import/complete`;
 
@@ -718,6 +722,62 @@ async function writeTerminalError(ctx, state, code, message, extra = {}) {
   await saveStatus(ctx, state, { code, message, ...extra });
   console.error(`[repo-import] ${state}/${code}: ${message}`);
   return 0;
+}
+
+/** Worker 已确认开 PR 后写 done 状态失败时留下的完成标记（跨 step 交给 --fail-fallback 补写 done）。 */
+function doneMarkerPath(ticket) {
+  return path.join(os.tmpdir(), `repo-import-done-${ticket}.json`);
+}
+
+function readDoneMarker(ticket) {
+  try {
+    const raw = fs.readFileSync(doneMarkerPath(ticket), 'utf8');
+    const obj = JSON.parse(raw);
+    if (!obj || obj.ticket !== ticket || typeof obj.pr !== 'string') return null;
+    if (!/^[0-9a-f]{64}$/.test(String(obj.sha256 || ''))) return null;
+    if (!Number.isInteger(obj.size) || obj.size <= 0) return null;
+    return obj;
+  } catch {
+    return null;
+  }
+}
+
+function clearDoneMarker(ticket) {
+  try {
+    fs.unlinkSync(doneMarkerPath(ticket));
+  } catch {
+    /* 标记不存在或清理失败不影响状态结论 */
+  }
+}
+
+/**
+ * Worker 已回 ok:true 后的收尾：先写完成标记，再重试写 done 状态。
+ * 关键约束：绝不能因为最后一次 push 失败就反发 ok:false 或用 failed 覆盖已完成结论。
+ */
+async function persistDoneState(ctx, pr, sha256, size) {
+  const marker = { ticket: ctx.ticket, pr, sha256, size, repoUrl: ctx.repo.url };
+  try {
+    fs.writeFileSync(doneMarkerPath(ctx.ticket), JSON.stringify(marker), 'utf8');
+  } catch (err) {
+    console.error(`[repo-import] 写完成标记失败（仍继续重试写 done）：${err && err.message ? err.message : err}`);
+  }
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      await saveStatus(ctx, 'done', { result: { pr }, sha256, size });
+      clearDoneMarker(ctx.ticket);
+      return true;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) await ctx.deps.sleep(500 * attempt);
+    }
+  }
+  console.error(
+    `[repo-import] 写 done 状态失败（已保留完成标记等待失败兜底重试）：${
+      lastErr && lastErr.message ? lastErr.message : lastErr
+    }`,
+  );
+  return false;
 }
 
 /** chosen 复核：GET release，确认 asset 确实属于该 release/repo（计划 §4.2/§5.2 安全清单）。 */
@@ -839,7 +899,9 @@ async function runArchive(ctx) {
   const size = Number(payload.size);
   const releaseId = Number(payload.releaseId);
   const assetName = String(payload.assetName || '');
-  const upstreamAssetId = Number(payload.assetId);
+  // upstreamAssetId = 上游 Release 资产 id（Worker submit dispatch 时取自 status.chosen.assetId）。
+  // 兼容旧版 Worker dispatch 一版：新字段缺省时回退读旧的双义字段 assetId。
+  const upstreamAssetId = Number(payload.upstreamAssetId ?? payload.assetId);
 
   if (
     !SHA256_RE.test(sha256) ||
@@ -848,7 +910,7 @@ async function runArchive(ctx) {
     !assetName ||
     !Number.isInteger(upstreamAssetId) || upstreamAssetId <= 0
   ) {
-    const error = '归档参数不完整或不合法（releaseId / assetId / sha256 / size / assetName 缺失）';
+    const error = '归档参数不完整或不合法（releaseId / upstreamAssetId / sha256 / size / assetName 缺失）';
     await notifyWorker(ticket, false, 0, error, opts);
     return writeTerminalError(ctx, 'failed', 'bad_payload', error);
   }
@@ -886,20 +948,26 @@ async function runArchive(ctx) {
     uploadedAssetId = Number(up.assetId) || 0;
   } catch (err) {
     const error = `上传归档资产失败：${err && err.message ? err.message : err}`;
-    // 没有拿到 assetId（可能根本没建成，也可能响应丢失）；Worker 侧按 assetId=0 处理，不做删除。
+    // 没有拿到 uploadedAssetId（可能根本没建成，也可能响应丢失）；Worker 侧按 0 处理，不做删除。
     await notifyWorker(ticket, false, 0, error, opts);
     return writeTerminalError(ctx, 'failed', 'upload_failed', error, { sha256, size });
   }
 
   // 3) 回调 Worker 开 PR / 失败清理。收尾段任何意外异常都按计划 §5.2 archive 第 4 步处理：
   //    已拿到 uploadedAssetId 就带 id 通知 Worker 清理，再尽力写 failed。
+  //    但 Worker 已 ok:true（PR 已开）之后的收尾失败不属于失败路径：只能补写 done，不得反发 false。
+  let acceptedPr = null;
   try {
     const notified = await notifyWorker(ticket, true, uploadedAssetId, '', opts);
     if (notified.json && notified.json.ok === true) {
       const pr = typeof notified.json.pr === 'string' ? notified.json.pr : '';
-      await saveStatus(ctx, 'done', { result: { pr }, sha256, size: buffer.length });
-      console.log(`[repo-import] done：${pr || '(Worker 未返回 PR 链接)'}`);
-      return 0;
+      acceptedPr = pr;
+      if (await persistDoneState(ctx, pr, sha256, buffer.length)) {
+        console.log(`[repo-import] done：${pr || '(Worker 未返回 PR 链接)'}`);
+        return 0;
+      }
+      // 留给 workflow 的 --fail-fallback：它看到完成标记后会先重试写 done，不会发 false。
+      return 1;
     }
 
     // Worker 业务失败（HTTP 200 ok:false，Worker 自己删 asset）或回调网络失败（已重试 2 次）。
@@ -913,6 +981,12 @@ async function runArchive(ctx) {
     });
     return 0;
   } catch (err) {
+    if (acceptedPr !== null) {
+      // Worker 已确认成功；外层异常只可能是收尾写 done 链路，补写 done 后返回非零交给兜底，
+      // 绝不能走下面的 notify false / 写 failed。
+      if (await persistDoneState(ctx, acceptedPr, sha256, buffer.length)) return 0;
+      return 1;
+    }
     const error = `归档收尾异常：${err && err.message ? err.message : err}`;
     console.error(`[repo-import] ${error}`);
     if (uploadedAssetId > 0) {
@@ -952,6 +1026,32 @@ async function runFailFallback(env, deps) {
   if (!ticket) {
     console.error('[repo-import] --fail-fallback：PAYLOAD_JSON 中没有合法 ticket，跳过通知');
     return 0;
+  }
+
+  // 若主 step 已拿到 Worker ok:true，但 done 状态最终没写成功：只补写 done，绝不发 false 回调。
+  const marker = readDoneMarker(ticket);
+  if (marker) {
+    const markerRepoUrl = typeof marker.repoUrl === 'string' && marker.repoUrl ? marker.repoUrl : repoUrl;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        await saveStatus(
+          { ticket, repo: { url: markerRepoUrl }, env, deps },
+          'done',
+          { result: { pr: marker.pr }, sha256: marker.sha256, size: marker.size },
+        );
+        clearDoneMarker(ticket);
+        console.log(`[repo-import] --fail-fallback：补写 done 成功（PR ${marker.pr || '未知'}）`);
+        return 0;
+      } catch (err) {
+        if (attempt < 3) await deps.sleep(500 * attempt);
+        else {
+          console.error(
+            `[repo-import] --fail-fallback 补写 done 失败：${err && err.message ? err.message : err}`,
+          );
+        }
+      }
+    }
+    return 1;
   }
 
   await notifyWorker(ticket, false, 0, FALLBACK_MESSAGE, {
@@ -1036,6 +1136,8 @@ export async function runRepoImport(options = {}) {
     console.error(`[repo-import] 未捕获异常：${err && err.stack ? err.stack : err}`);
     try {
       if (payload.mode === 'archive') {
+        // Worker 已 ok:true 之后的收尾异常已经写完成标记：交给兜底补写 done，不能反发 false。
+        if (readDoneMarker(payload.ticket)) throw err;
         await notifyWorker(payload.ticket, false, 0, message, notifyOptions(ctx));
         await saveStatus(ctx, 'failed', { code: 'unexpected_error', message });
       } else {
