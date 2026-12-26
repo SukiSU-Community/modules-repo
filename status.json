@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "ticket": "ebbfc7eb679270cbbeb6932af3953c07",
+  "state": "done",
+  "repo": "https://github.com/yufeng-liang/tsuki-module-import-e2e",
+  "at": 1798301831209,
+  "candidates": [],
+  "chosen": null,
+  "module": null,
+  "sha256": "c614fbee8b417f93833fe2d84b0a3d652b0af2afefbea1daa687aa939f461df1",
+  "size": 628,
+  "message": "",
+  "code": "",
+  "result": {
+    "pr": "https://github.com/SukiSU-Community/modules-repo/pull/163"
+  }
+}
