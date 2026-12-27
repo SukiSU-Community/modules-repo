@@ -103,7 +103,7 @@
     {
       "kind": "revoke",
       "reason": "other",
-      "by": "ci:audit@pending",
+      "by": "ci:audit@7312679d9ec077523e56cb60a858f963e9a48c27",
       "at": "2026-12-27T01:56:09.108Z",
       "note": "E2E 仓库导入测试模块，验证完成后由维护者要求下架",
       "id": "tsuki-e2e-import-test",
@@ -120,7 +120,7 @@
     {
       "kind": "revoke",
       "reason": "other",
-      "by": "ci:audit@pending",
+      "by": "ci:audit@7312679d9ec077523e56cb60a858f963e9a48c27",
       "at": "2026-12-27T01:56:09.674Z",
       "note": "维护者要求下架",
       "id": "device_faker",
