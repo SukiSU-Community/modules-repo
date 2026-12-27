@@ -1,6 +1,6 @@
 {
   "schema": "sukisu-dispositions-v2",
-  "lastUpdate": 1798352808897,
+  "lastUpdate": 1798369394430,
   "dispositions": [
     {
       "kind": "revoke",
@@ -148,6 +148,27 @@
           "file": "evidence/d8907d683625ca1af38ad4f9d88ea3e00c9417dc1fe124afb5f36a45f26d6812.json",
           "pr": 197,
           "at": "2026-12-27T06:26:48.897Z"
+        }
+      ]
+    },
+    {
+      "kind": "revoke",
+      "reason": "other",
+      "by": "ci:audit@5aa10d5e4da3f7f418bdecd8fef23443383108d6",
+      "at": "2026-12-27T11:03:14.430Z",
+      "note": "E2E 仓库导入测试模块 v1.0.2（versionCode 102），真机全链路验证完成后由维护者要求下架",
+      "id": "tsuki-e2e-import-test",
+      "sha256": "981369124d7618b3d54087290ac5a4f053d58d7b12a5360147a5ff58224bdd98",
+      "versionCode": 102,
+      "subject": {
+        "coolapkUid": "2781460",
+        "username": "彧祜"
+      },
+      "evidence": [
+        {
+          "file": "evidence/178d1e3fb34dd5641411eaf4a356626a8c09e1db544a8a5c497f15bc0294ce12.json",
+          "pr": 215,
+          "at": "2026-12-27T11:03:14.430Z"
         }
       ]
     }
