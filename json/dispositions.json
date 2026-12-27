@@ -137,7 +137,7 @@
     {
       "kind": "revoke",
       "reason": "other",
-      "by": "ci:audit@pending",
+      "by": "ci:audit@d1b3c9e5df7e041731eadee9cff52f9adb6bb07b",
       "at": "2026-12-27T06:26:48.897Z",
       "note": "E2E 仓库导入测试模块 v1.0.1（versionCode 101），真机全链路验证完成后由维护者要求下架",
       "id": "tsuki-e2e-import-test",
