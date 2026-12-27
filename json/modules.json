@@ -1,6 +1,6 @@
 {
   "name": "SukiSU-Ultra Modules",
-  "lastUpdate": 1798352809216,
+  "lastUpdate": 1798368024071,
   "modules": [
     {
       "id": "YH_YC",
@@ -98,9 +98,23 @@
       "submittedAt": 1797683838122,
       "repoUrl": "https://github.com/LSPosed/LSPosed",
       "repoVerified": true,
-      "repoCheckedAt": 1798281020108,
+      "repoCheckedAt": 1798367935571,
       "updateJson": "https://lsposed.zip/update.json",
       "versions": [
+        {
+          "version": "v2.2.3 (7991)",
+          "versionCode": 7991,
+          "zipUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/52c10034201d9d6c227d7b9068c27fd9eaf27bafeaa395db715051ff0c9ec948.zip",
+          "size": 6178697,
+          "time": 1798349624000,
+          "sha256": "52c10034201d9d6c227d7b9068c27fd9eaf27bafeaa395db715051ff0c9ec948",
+          "repoTag": "ci-7991",
+          "repoDigest": "sha256:52c10034201d9d6c227d7b9068c27fd9eaf27bafeaa395db715051ff0c9ec948",
+          "auto": true,
+          "autoVia": "repo",
+          "prerelease": true,
+          "publishedAt": 1798368024069
+        },
         {
           "version": "v2.2.3 (7987)",
           "versionCode": 7987,
@@ -170,11 +184,11 @@
         ],
         "counts": {
           "high": 16,
-          "medium": 61,
+          "medium": 62,
           "low": 15,
           "info": 16
         },
-        "checkedAt": 1798281066266
+        "checkedAt": 1798367969452
       }
     }
   ]
