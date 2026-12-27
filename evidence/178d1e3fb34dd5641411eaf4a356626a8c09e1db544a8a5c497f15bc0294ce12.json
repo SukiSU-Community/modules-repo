@@ -1,0 +1,53 @@
+{
+  "schema": "sukisu-report-evidence-v1",
+  "reportId": "maintainer-takedown-tsuki-e2e-import-test-102",
+  "package": {
+    "id": "tsuki-e2e-import-test",
+    "versionCode": 102,
+    "sha256": "981369124d7618b3d54087290ac5a4f053d58d7b12a5360147a5ff58224bdd98",
+    "assetName": "981369124d7618b3d54087290ac5a4f053d58d7b12a5360147a5ff58224bdd98.zip",
+    "releaseTag": "assets-v1",
+    "assetUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/981369124d7618b3d54087290ac5a4f053d58d7b12a5360147a5ff58224bdd98.zip",
+    "size": 404
+  },
+  "reporter": {
+    "coolapkUid": "2781460",
+    "username": "彧祜"
+  },
+  "reason": "E2E 仓库导入测试模块 v1.0.2（versionCode 102），真机全链路验证完成后由维护者要求下架",
+  "verdict": {
+    "established": true,
+    "code": "located",
+    "thresholds": {
+      "identified": true,
+      "locatedAll": true
+    },
+    "hits": [
+      {
+        "claimedFile": "module.prop",
+        "entry": "module.prop",
+        "entryOffset": 0,
+        "quoteBytes": 168,
+        "quoteSha256": "3c806960dc400667ee8757c344735749e5e2a6d2a8409b70ee50a1ec6e130354",
+        "excerpt": "id=tsuki-e2e-import-test\nname=E2E Repo Import Test\nversion=v1.0.2\nversionCode=102\nauthor=E2E\ndescription=Cached raw status polling + floating label verification build\r\n"
+      }
+    ],
+    "misses": [],
+    "unreadableEntries": []
+  },
+  "sources": {
+    "pending": {
+      "path": "pending/tsuki-e2e-import-test/102.json",
+      "commitSha": "e237a931a980666eac21d05a8abedb161250f5ce",
+      "commitSubject": "pending: tsuki-e2e-import-test 102 (#215)"
+    },
+    "pr": {
+      "number": 215,
+      "url": "https://github.com/SukiSU-Community/modules-repo/pull/215"
+    },
+    "auditComment": {
+      "id": 8118403782,
+      "url": "https://github.com/SukiSU-Community/modules-repo/pull/215#issuecomment-8118403782"
+    }
+  }
+}
