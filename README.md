@@ -1091,6 +1091,9 @@ node scripts/revoke.mjs --id <模块ID> [--version-code <n>] [--sha256 <64hex>] 
      --kind revoke|deny --reason <公示分类> \
      --by ci:audit@<这条台账 PR 上 C1 的 40 位 sha> \
      --note "<给人看的说明>" [--verify <任何人都能跑的复核命令>] [--dry-run] [--no-harvest]
+# 普通 reason（非 test-probe）默认还要给真实包内定位（可组合、可重复）：
+#   --quote "<包内原样摘录>" | --quote-entry <zip 条目名，如 module.prop>
+#   | --quote-file <quotes.json> | --report <sukisu-report-todo-v1 / 证据 JSON>
 ```
 
 `--by` 只能是机器章 `ci:audit@<40 位小写十六进制>`（或第一枚提交用的待盖值 `ci:audit@pending`）——
@@ -1100,23 +1103,53 @@ node scripts/revoke.mjs --id <模块ID> [--version-code <n>] [--sha256 <64hex>] 
 **`--reason test-probe` 必须同时给 `--sha256`**：探针档复核的是「这一枚具体的包什么也不做」
 （判据见 GOVERNANCE 3.1），只写 id 抹整个模块在这一档上没有可判的对象，写入端直接拒。
 
+**其他 reason（`malware` / `policy` / `copyright` / `impersonation` / `security` / `abandoned` / `other`，含 `deny`）
+默认走报告证据链**：`revoke.mjs` 调 `scripts/report-evidence.mjs` 生成 `sukisu-report-evidence-v1`，
+`verify-report-evidence.mjs` 对这些 reason 只认这一份 schema。它必须从真实数据算，不能手写占位：
+
+1. **锚定产物**：读 `json/modules.json`（revoke 在重算索引前运行，它就是 main 那份索引），用与复核器同一份
+   `publishedVersion` 找到「同 id + 同 sha256（+versionCode）」的已发布版本；取包地址**只认索引里的 `zipUrl`**，
+   不接受输入 JSON 自带的地址（防「自带一枚包给自己造绿结论」）。
+2. **下载实算**：按索引地址下载，实算 sha256 必须等于处置点名的那一枚，否则拒写。
+3. **包内逐字定位**（四种输入可叠加，至少给一种）：
+   - `--quote "<包内原文>"`：按 UTF-8 字节在全部条目里逐字 `indexOf`，**不 trim、不折叠空格/标点/换行**，
+     可重复传多条；`--entry <条目名>` 可把搜索限定在一个条目内；
+   - `--quote-entry <zip 条目名>`：把整条解压条目作为一段引用（偏移 0，长度 = 条目字节数，如 `module.prop`）；
+   - `--quote-file <quotes.json>`：字符串数组，或 `{entry,file,quote}` 对象数组，也支持 `{quotes:[...]}` 包装；
+   - `--report <JSON>`：Worker 的 `sukisu-report-todo-v1` 举报待办，或已有的 `sukisu-report-evidence-v1`；
+     里面已有的坐标会被**重新逐字节复核**，不轻信。
+4. 组装成与 Worker `buildLedgerEvidence` 同形的证据文档（`verdict.established=true`、
+   `thresholds.locatedAll=true`、非空 `hits`，每条含 `claimedFile` / `entry` / `entryOffset` /
+   `quoteBytes` / `quoteSha256`），并附不可变 `sources` 块（pending 提交、PR、审核评论）。
+
+**fail-closed**：没有任何定位输入、索引里找不到锚点、下载摘要不符、引用在包里逐字找不到、或报告坐标复核不过时，
+命令打印清晰原因并以退出码 **5** 结束，**不写台账也不写证据**——一份空 `hits` / 假坐标的证据在 approve 复核那一步
+必红，还会把一次本可补救的处置卡在 PR 外面。`--dry-run` 仍会先跑证据收集（与旧行为一致），但不落盘。
+`--no-harvest` 是唯一显式逃生口：台账照写、不带 `evidence`，CI 复核会红，事后必须补证据。
+
 ### 同一条命令还会固化证据（§8）
 
-下处置的那一刻，`revoke.mjs` 顺手把**被处置的那一包当初审核过的东西**收进一个文件：
+下处置的那一刻，`revoke.mjs` 会把证据落成 `evidence/<sha256>.json` —— **文件名就是文件字节的 SHA-256**，
+字节定义 `JSON.stringify(对象,null,2) + 一个换行`。于是同一份内容生成两次必然落回同一个名字，
+而「悄悄改掉一份已被人引用的证据」在结构上不可能不留痕迹：改名就是另一个文件，改内容就是撞名。
+证据按 reason 分两条链（见上一节与 GOVERNANCE 第 3、4 节）：
 
-- 从 git 历史捞出 `pending/<id>/<versionCode>.json` 那一份 blob（合并时 `--consume` 把它从工作树删掉了，
-  但历史里永远在）；
-- 从承载它的 PR 评论里捞出扫描报告的呈现块（`audit.yml` 贴的那条，永久可回访）；
-- 写成 `evidence/<sha256>.json` —— **文件名就是它自己字节的 SHA-256**，
-  字节定义 `JSON.stringify(对象,null,2) + 一个换行`。于是同一份内容固化两次必然落回同一个名字，
-  而「悄悄改掉一份已被人引用的证据」在结构上不可能不留痕迹：改名就是另一个文件，改内容就是撞名。
+- **探针链（`reason=test-probe`，`scripts/harvest-evidence.mjs`）**：把**被处置那一包当初审核过的东西**收进
+  `sukisu-evidence-v1`：从 git 历史捞出 `pending/<id>/<versionCode>.json` 那一份 blob（合并时 `--consume` 把它从
+  工作树删掉了，但历史里永远在），再从承载它的 PR 评论里捞出扫描报告的呈现块（`audit.yml` 贴的那条，永久可回访）。
+  捞不到证据时这条处置**照写**，只是不带 `subject` / `evidence` 两个键 —— 写一个指向不存在文件的指针会被
+  `verify-index-pr` 的互指认判红，等于把处置卡在 PR 外面；命令会打出一句怎么补跑。
+- **报告证据链（其他 reason，`scripts/report-evidence.mjs`）**：从索引锚定的已发布包与包内逐字定位实算
+  `sukisu-report-evidence-v1`，失败即退出 5 拒写（详见上一节）；pending 历史只用于补充 `sources` 来源块与
+  `subject` 署名，它缺失不阻断「索引包 + 实算定位」这条复核主线。
 
-台账里那条记录同时被填上 `subject`（被处置人的 `coolapkUid` + 当时的昵称快照，公示页的人卡按它聚合）
-和 `evidence[]`（指向那些文件）。这两个字段是 schema **v2** 新增的可选字段，所以：
+台账里那条记录的 `subject`（被处置人的 `coolapkUid` + 当时的昵称快照，公示页的人卡按它聚合）与 `evidence[]`
+（指向证据文件）是 schema **v2** 新增的可选字段。注意两层署名分离：台账 `subject` 只取 pending 投稿记录里的上传者；
+报告证据文档里的 `reporter` 是举报/取证主体（用户举报时是举报人），不会被当成被处置作者挂进台账。
 
-- 捞不到证据时这条处置**照写**，只是不带这两个键 —— 写一个指向不存在文件的指针会被
-  `verify-index-pr` 的互指认判红，等于把处置卡在 PR 外面。命令会打出一句怎么补跑。
-- 想跳过这一步用 `--no-harvest`（离线跑、或者这个克隆没有投稿历史时用）。
+另外两条不变的约束：
+
+- 想完全跳过证据这一步用 `--no-harvest`（离线跑、或者这个克隆没有投稿历史时用；普通处置这样写后 approve 会红）。
 - 证据文件与台账必须**同一条 PR**：`evidence/**` 只在「这条 PR 同时改了台账」时才算合法文件。
 
 `--by` 的旧形状（评论永久链接、以及更早的 `gh:<login>@issuecomment-<id>`）都已退场，现在只收机器章

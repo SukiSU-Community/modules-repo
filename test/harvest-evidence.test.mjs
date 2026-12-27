@@ -311,14 +311,18 @@ const quiet = () => {
  */
 const SEAL_BY = `ci:audit@${'ab'.repeat(20)}`;
 
-test('revoke 接合：固化成功 ⇒ 台账条目带 subject/evidence，证据文件真落盘', async () => {
+// 2026-12-27 起，非 test-probe reason 改走 report-evidence.mjs 的 sukisu-report-evidence-v1
+// （见 test/report-evidence.test.mjs 的 revoke 接合用例）；下面三条仍锁 harvest 探针链路与
+// 两套证据共用的 ledgerFieldsFrom / 落盘 / 撞名保护。探针 id 必须落在 PROBE_ID_RE 命名空间，
+// 这里的 deps.harvest 是整段注入的假实现，所以夹具里的 mod_a 只作为证据内容来源。
+test('revoke 接合（test-probe）：固化成功 ⇒ 台账条目带 subject/evidence，证据文件真落盘', async () => {
   const { dir, comments } = gitFixture();
   const h = await harvest({ cwd: dir, selectors: { id: 'mod_a' }, deps: gitDeps(dir, comments) });
   const s = revokeSandbox(dir);
   const io = quiet();
   const rc = await revokeMain(['--ledger', s.ledgerPath, '--index', s.indexPath, '--pending', s.pendingPath,
     '--evidence-dir', dir,
-    '--id', 'mod_a', '--kind', 'revoke', '--reason', 'malware', '--by', SEAL_BY],
+    '--id', 'probe-a', '--sha256', 'a'.repeat(64), '--kind', 'revoke', '--reason', 'test-probe', '--by', SEAL_BY],
   io, { harvest: async () => h, now: () => new Date('2026-10-17T00:00:00Z') });
   assert.equal(rc, 0, io.out.concat(io.err).join('\n'));
   const ledger = JSON.parse(fs.readFileSync(s.ledgerPath, 'utf8'));
@@ -332,11 +336,11 @@ test('revoke 接合：固化成功 ⇒ 台账条目带 subject/evidence，证据
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('revoke 接合：固化没东西 ⇒ 条目不带那两个键，并打出一句怎么补', async () => {
+test('revoke 接合（test-probe）：固化没东西 ⇒ 条目不带那两个键，并打出一句怎么补', async () => {
   const s = revokeSandbox();
   const io = quiet();
   const rc = await revokeMain(['--ledger', s.ledgerPath, '--index', s.indexPath, '--pending', s.pendingPath,
-    '--id', 'mod_a', '--kind', 'revoke', '--reason', 'malware', '--by', SEAL_BY],
+    '--id', 'probe-a', '--sha256', 'a'.repeat(64), '--kind', 'revoke', '--reason', 'test-probe', '--by', SEAL_BY],
   io, { harvest: async () => ({ ok: false, files: [], notes: [], scanned: 3, whyEmpty: '3 条 pending 提交里没有一条命中' }) });
   assert.equal(rc, 0);
   const entry = JSON.parse(fs.readFileSync(s.ledgerPath, 'utf8')).dispositions[0];
@@ -345,7 +349,7 @@ test('revoke 接合：固化没东西 ⇒ 条目不带那两个键，并打出�
   assert.ok(io.out.filter((l) => String(l).includes('harvest-evidence.mjs')).length > 0, '要给出事后补跑的那条命令');
 });
 
-test('revoke 接合：同名不同物的证据文件绝不覆盖，停下来问人', async () => {
+test('revoke 接合（test-probe）：同名不同物的证据文件绝不覆盖，停下来问人', async () => {
   const { dir, comments } = gitFixture();
   const h = await harvest({ cwd: dir, selectors: { id: 'mod_a' }, deps: gitDeps(dir, comments) });
   const abs = path.join(dir, ...h.files[0].path.split('/'));
@@ -355,7 +359,7 @@ test('revoke 接合：同名不同物的证据文件绝不覆盖，停下来问�
   const io = quiet();
   const rc = await revokeMain(['--ledger', s.ledgerPath, '--index', s.indexPath, '--pending', s.pendingPath,
     '--evidence-dir', dir,
-    '--id', 'mod_a', '--kind', 'revoke', '--reason', 'malware', '--by', SEAL_BY],
+    '--id', 'probe-a', '--sha256', 'a'.repeat(64), '--kind', 'revoke', '--reason', 'test-probe', '--by', SEAL_BY],
   io, { harvest: async () => h, now: () => new Date('2026-10-17T00:00:00Z') });
   assert.equal(rc, 6, '内容哈希撞车只有一种解释：证据被人改过');
   assert.equal(fs.readFileSync(abs, 'utf8'), '有人改过的一份内容\n', '不许覆盖');
