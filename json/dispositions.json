@@ -1,6 +1,6 @@
 {
   "schema": "sukisu-dispositions-v2",
-  "lastUpdate": 1798336569674,
+  "lastUpdate": 1798352808897,
   "dispositions": [
     {
       "kind": "revoke",
@@ -131,6 +131,23 @@
           "file": "evidence/042870c0325b377fa35c2cb4bb36b6cd9c1de86d21a40aeb4b2cdd396de60c38.json",
           "pr": 67,
           "at": "2026-12-27T01:56:09.674Z"
+        }
+      ]
+    },
+    {
+      "kind": "revoke",
+      "reason": "other",
+      "by": "ci:audit@d1b3c9e5df7e041731eadee9cff52f9adb6bb07b",
+      "at": "2026-12-27T06:26:48.897Z",
+      "note": "E2E 仓库导入测试模块 v1.0.1（versionCode 101），真机全链路验证完成后由维护者要求下架",
+      "id": "tsuki-e2e-import-test",
+      "sha256": "aa336631502631e8da8552630cdfde57c53089f5ba09e26106cb2e8d8fbe75a6",
+      "versionCode": 101,
+      "evidence": [
+        {
+          "file": "evidence/d8907d683625ca1af38ad4f9d88ea3e00c9417dc1fe124afb5f36a45f26d6812.json",
+          "pr": 197,
+          "at": "2026-12-27T06:26:48.897Z"
         }
       ]
     }

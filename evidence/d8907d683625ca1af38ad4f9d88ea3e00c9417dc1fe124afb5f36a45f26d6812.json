@@ -1,0 +1,38 @@
+{
+  "schema": "sukisu-report-evidence-v1",
+  "reportId": "maintainer-takedown-20261227-tsuki-e2e-import-test-101",
+  "package": {
+    "id": "tsuki-e2e-import-test",
+    "versionCode": 101,
+    "sha256": "aa336631502631e8da8552630cdfde57c53089f5ba09e26106cb2e8d8fbe75a6",
+    "assetName": "aa336631502631e8da8552630cdfde57c53089f5ba09e26106cb2e8d8fbe75a6.zip",
+    "releaseTag": "assets-v1",
+    "assetUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/aa336631502631e8da8552630cdfde57c53089f5ba09e26106cb2e8d8fbe75a6.zip",
+    "size": 392
+  },
+  "reporter": {
+    "coolapkUid": "2781460",
+    "uploader": "彧祜"
+  },
+  "reason": "E2E 仓库导入测试模块 v1.0.1，真机全链路验证完成后由维护者要求下架",
+  "verdict": {
+    "established": true,
+    "code": "located",
+    "thresholds": {
+      "identified": true,
+      "locatedAll": true
+    },
+    "hits": [
+      {
+        "claimedFile": "module.prop",
+        "entry": "module.prop",
+        "entryOffset": 0,
+        "quoteBytes": 151,
+        "quoteSha256": "00e13529f4c7ed526a06c28d03660560cba98f57f9a9caf1cf2debf343b49b6a",
+        "excerpt": "id=tsuki-e2e-import-test\nname=E2E Repo Import Test\nversion=v1.0.1\nversionCode=101\nauthor=yuhu\ndescription=E2E test module for repo import flow (v1.0.1)"
+      }
+    ],
+    "misses": [],
+    "unreadableEntries": []
+  }
+}
