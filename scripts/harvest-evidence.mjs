@@ -8,6 +8,12 @@
  * 这一步把三者收进一个文件，文件名 = **它自己字节的 SHA-256**，于是台账里那条
  * `evidence[].file` 指的东西既不可悄悄替换、也不需要信任何人的自述。
  *
+ * 2026-12-27 起，本脚本的 `sukisu-evidence-v1` 主要服务 `reason=test-probe` 探针链；
+ * 其他 reason（malware/policy/.../other，含 deny）的报告证据 `sukisu-report-evidence-v1`
+ * 由 `report-evidence.mjs` 生产（从索引锚定的已发布包 + 包内逐字定位实算）。
+ * 两条链共用本文件的 `canonicalBytes` / `evidencePathFor` / `sha256Hex` 与
+ * `ledgerFieldsFrom` 台账投影（后者兼容两种证据的包装层形状）。
+ *
  * 执行者是这条 CLI 而不是 CI job（spec §8 原本写的是 CI），原因量在 `index.yml:214-221`：
  *   1. org 禁止 GitHub Actions 创建/批准 PR；
  *   2. **Actions 推的提交不触发 pull_request 检查** ⇒ 固化 job 往台账 PR 分支推一发，
@@ -374,17 +380,26 @@ export function whyNoEvidence(scanned, unreadable, selectors) {
 export function ledgerFieldsFrom(harvested, now = new Date()) {
   if (!harvested.ok) return null;
   const at = new Date(now).toISOString();
+  // 两种证据文件共用这一个台账投影：
+  //   · 探针证据（sukisu-evidence-v1）：pr/subject 在 evidence 里面（harvest 写的形状）；
+  //   · 报告证据（sukisu-report-evidence-v1，report-evidence.mjs 生产）：pr/subject 放在文件包装层，
+  //     evidence 文档本身只带 reporter（可能是举报人，不能当被处置作者挂进台账 subject）。
+  const prOf = (f) => (f.pr ?? (f.evidence && f.evidence.pr ? f.evidence.pr.number : undefined));
+  const subjectOf = (f) => f.subject || (f.evidence && f.evidence.subject) || null;
   const refs = harvested.files.map((f) => ({
     file: f.path,
-    ...(f.evidence.pr ? { pr: f.evidence.pr.number } : {}),
+    ...(prOf(f) ? { pr: prOf(f) } : {}),
     at,
   }));
-  const uids = [...new Set(harvested.files.map((f) => f.evidence.subject.coolapkUid).filter(Boolean))];
+  const uids = [...new Set(harvested.files.map((f) => {
+    const s = subjectOf(f);
+    return s && s.coolapkUid;
+  }).filter(Boolean))];
   const out = { evidence: refs };
   if (uids.length === 1) {
-    const first = harvested.files[0].evidence;
+    const subj = subjectOf(harvested.files[0]);
     out.subject = { coolapkUid: uids[0] };
-    if (first.subject.username) out.subject.username = first.subject.username;
+    if (subj.username) out.subject.username = subj.username;
   }
   return out;
 }

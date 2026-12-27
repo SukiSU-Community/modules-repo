@@ -135,9 +135,22 @@ API 允许先建提交对象、后建分支，所以分支被创建的那一瞬�
 见 `README.md` 的「处置（下架 / 拉黑）」一节：台账是推导的第二个输入，三处拦截的失效方向
 刻意不对称，`by` 是钉在某一枚提交上的机器章，`verify` 是可复验命令。
 入口只有一个：`scripts/revoke.mjs`（它只写台账 + 调 build-index 重算，绝不手改索引）。
-同一条命令会把被处置那一包的原始记录与审核报告固化成 `evidence/<sha256>.json`（文件名 = 它自己字节的
-SHA-256），并给台账条目填上 `subject` / `evidence`；捞不到证据就退回不带这两个键，并打出补跑的命令 ——
-详见 `README.md` 的「同一条命令还会固化证据」。
+同一条命令会把证据落成 `evidence/<sha256>.json`（文件名 = 文件字节的 SHA-256，内容寻址），并给台账条目填上
+`subject` / `evidence`。证据按 reason 分两条生产链，与 `verify-report-evidence.mjs` 的两套复核一一对应：
+
+- `reason=test-probe` 走探针链：`harvest-evidence.mjs` 从 git 历史固化 `sukisu-evidence-v1`（pending 原始记录 +
+  PR 审核评论）；捞不到时处置照写、只是不带 `subject` / `evidence`，命令打印补跑方式（CI 复核会红，事后必须补）。
+- 其他 reason（`malware` / `policy` / `copyright` / `impersonation` / `security` / `abandoned` / `other`，含 `deny`）
+  走报告证据链：`report-evidence.mjs` 先在 base 索引里锚定处置点名的那枚已发布产物（同 id + 同 sha256，取包地址
+  只认索引里的 `zipUrl`），下载并实算摘要，再用 `--quote` / `--quote-entry` / `--quote-file` / `--report` 给出的定位
+  在包内逐字节找到引用，产出 `sukisu-report-evidence-v1`（`verdict.established=true`、`thresholds.locatedAll=true`、
+  非空 `hits`，每条带条目名 / 字节偏移 / 长度 / 引用段摘要）。**缺定位输入、索引锚点缺失、下载摘要不符或引用在包内
+  找不到时，直接退出 5 并拒写台账与证据**，绝不写空 `hits` 或占位坐标；`--no-harvest` 是唯一显式逃生口（台账照写、
+  approve 会红，事后必须补证据）。
+
+两层署名不许混：台账 `subject`（被处置作者）只取 pending 投稿记录里的上传者；证据文档里的 `reporter` 是举报/取证
+主体（用户举报时是举报人），不能反过来挂成被处置作者。这里说的是 `revoke.mjs` 人手入口；Worker 定时自动入口的
+`subject` 缺口仍见下一段。详见 `README.md` 的「同一条命令还会固化证据」。
 
 **写台账的入口现在是两个，走的是同一枚章**：`revoke.mjs` 是人手那一条（维护者拿着自己的凭据），
 Worker 的定时器是自动那一条（每 30 分钟捞一批成立的举报，每轮上限 8 枚产物，开一条台账 PR）。
@@ -183,7 +196,8 @@ Worker 的定时器是自动那一条（每 30 分钟捞一批成立的举报，
 - 仍然**不进**这个公开仓库的东西：客户端本地保存的身份 `secret`（32 位 hex，反推不出承诺，
   也永不上传）、原始投稿包（仓库里只有它的 `sha256` 与 `size`，zip 在投稿人的 Release 上）、
   服务端的待审队列与限流/会话状态、以及举报材料原件（公开的只有结论与复验指针，见第 5 节）。
-- 侵权与授权争议：出具权利证明后走 `revoke.mjs`（`--reason copyright`），处置记录与理由公开。
+- 侵权与授权争议：出具权利证明后走 `revoke.mjs`（`--reason copyright`，按第 4 节补包内定位证据；
+  暂时只有权利证明、没有包内引用时显式 `--no-harvest` 先写台账，approve 会红、事后必须补），处置记录与理由公开。
 - 被下架不等于被定罪。公示页写的是「命中了什么、什么理由、哪一次运行下的、什么时候」，
   全部指向可回访的章与复验命令；不服就走第 5 节。
 

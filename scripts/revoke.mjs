@@ -5,17 +5,29 @@
  * 它存在的理由是一条不变式：**json/modules.json 只能由 build-index 从 pending + 台账推导**。
  * 所以这个脚本只做三件事：
  *   1. 往 json/dispositions.json 追加一条**有署名、有时间、有分类**的处置记录；
- *   2. 用 §8 固化（harvest-evidence.mjs）把被处置那一包的证据落成 `evidence/<sha256>.json`，
- *      并给这条记录带上 `subject` / `evidence`（拿不到证据就退成不带这两个键，见那条注释）；
+ *   2. 把被处置那一包的证据落成 `evidence/<sha256>.json`，并给这条记录带上 `subject` / `evidence`。
+ *      证据按 reason 分两个 schema（verify-report-evidence.mjs 分别复核，互不走串）：
+ *        · kind=revoke 且 reason=test-probe：§8 审核证据 `sukisu-evidence-v1`
+ *          （harvest-evidence.mjs，pending + 审核评论）；deny+test-probe 是矛盾组合，rc=2 拒绝；
+ *        · 其他组合（malware/policy/copyright/impersonation/security/abandoned/other，含 deny）：
+ *          报告证据 `sukisu-report-evidence-v1`（report-evidence.mjs，从索引锚定的已发布包与包内
+ *          逐字定位实算；缺定位信息直接拒写，不产无效证据）。
+ *      显式 `--no-harvest` 可跳过证据（台账照写、CI 复核会红，事后必须补）；
  *   3. 用子进程调 scripts/build-index.mjs 重算索引（不自己写索引 —— 免得这里成为第二份写路径）。
  * 然后打印该走的分支/PR 步骤。索引最终对不对，由 CI 的 derive（verify-index-pr）说了算，
  * 不由这个脚本说了算 —— 它的作者也是人，人也会写错。
  *
  * 用法：
+ *   # 探针包（test-probe 走 sukisu-evidence-v1 探针链路，无需定位输入）
  *   node scripts/revoke.mjs --id e2e_probe_min --kind revoke --reason test-probe \
- *        --by gh:yufengliang@issuecomment-12345 --note "流水线验证留下的探针包" [--dry-run]
- *   node scripts/revoke.mjs --uid 10086001 --kind deny --reason impersonation --by gh:... --note ...
- *   node scripts/revoke.mjs --id some_mod --version-code 12 --sha256 <64hex> --kind revoke --reason malware --by gh:...
+ *        --by ci:audit@<40hex> --note "流水线验证留下的探针包" [--dry-run]
+ *   # 普通处置（其他 reason 走 sukisu-report-evidence-v1，必须给真实包内定位）
+ *   node scripts/revoke.mjs --id some_mod --version-code 12 --sha256 <64hex> --kind revoke \
+ *        --reason malware --by ci:audit@<40hex> --note "…" \
+ *        --quote-entry module.prop \
+ *        [--quote "<包内原样摘录，可重复>"] [--quote-file quotes.json] [--report report.json]
+ *   # 只按 uid 的拉黑 / 只按 id 的整模块下架没有产物锚点，过不了报告证据复核：
+ *   # 要么补 --sha256（产物级处置），要么显式 --no-harvest 先写台账（approve 会红）。
  *
  * 只用 node: 内置模块（本仓库硬约束）。
  */
@@ -27,6 +39,7 @@ import { fileURLToPath } from 'node:url';
 
 import { DISPOSITIONS_SCHEMA, REASONS, loadDispositions, parseDispositions } from './dispositions.mjs';
 import { harvest, ledgerFieldsFrom } from './harvest-evidence.mjs';
+import { collectReportEvidence, loadLocationInputs, REPORT_EVIDENCE_SCHEMA } from './report-evidence.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(__dirname, '..');
@@ -121,6 +134,9 @@ export function sameSelectors(a, b) {
   return keys.every((k) => String(a[k] ?? '') === String(b[k] ?? ''));
 }
 
+/** 可重复传的参数：收集成数组（--quote / --quote-entry 支持多条定位）。 */
+const ARRAY_KEYS = new Set(['quote', 'quote-entry']);
+
 export function parseArgs(argv) {
   const o = { kind: 'revoke' };
   for (let i = 0; i < argv.length; i++) {
@@ -129,6 +145,14 @@ export function parseArgs(argv) {
     const k = a.slice(2);
     if (k === 'dry-run' || k === 'no-harvest') { o[k] = true; continue; }
     const v = argv[i + 1];
+    if (ARRAY_KEYS.has(k)) {
+      const arr = Array.isArray(o[k]) ? o[k] : [];
+      // 缺值时记 true（与裸 flag 同形），真正使用处会给出「必须跟一段原文」的清晰报错。
+      arr.push(v === undefined || v.startsWith('--') ? true : v);
+      o[k] = arr;
+      if (v !== undefined && !v.startsWith('--')) i++;
+      continue;
+    }
     if (v === undefined || v.startsWith('--')) { o[k] = true; continue; }
     o[k] = v;
     i++;
@@ -146,7 +170,11 @@ export async function main(argv = process.argv.slice(2), io = console, deps = {}
           --kind revoke|deny --reason ${REASONS.join('|')}
           --by ${MACHINE_SEAL_PREFIX}<这条台账 PR 的 head commit sha>
           [--note <公示说明>] [--verify <复核命令>] [--dry-run] [--no-harvest]
-          （--reason test-probe 必须同时带 --id 与 --sha256，且 id 要落在 probe- / e2e- / canary- / selftest- 命名空间）`;
+          非 test-probe 原因默认生成 ${REPORT_EVIDENCE_SCHEMA}，还必须给真实包内定位（可组合）：
+            --quote "<包内原样摘录>"（可重复） | --quote-entry <zip 条目名，如 module.prop>（可重复）
+            | --quote-file <quotes.json> | --report <sukisu-report-todo-v1/证据 JSON>
+          （--reason test-probe 走探针证据 sukisu-evidence-v1，必须同时带 --id 与 --sha256，
+            且 id 要落在 probe- / e2e- / canary- / selftest- 命名空间；--no-harvest 可跳过全部证据）`;
   if (!flags.id && !flags.sha256 && !flags.uid) {
     io.error(`[revoke] 必须至少给一个选择器（--id / --sha256 / --uid）。\n${usage}`);
     return 2;
@@ -166,17 +194,26 @@ export async function main(argv = process.argv.slice(2), io = console, deps = {}
   //   ③ id 必须落在探针命名空间（PROBE_ID_RE）里：这条 reason 的判据是「包内什么也不做」，
   //      它对一枚真模块的包也照样成立 —— 没有这道身份约束，一个内容无害的真包就能被标成
   //      test-probe 下架，而机器章只核「复核成立」，核不出「这枚包本来就是我方的」。
-  if (flags.reason === 'test-probe' && !flags.id) {
+  // 探针档在复核器里的分支条件是 `kind==='revoke' && reason==='test-probe'`（见
+  // verify-report-evidence.mjs 的 isProbe），写入端必须用同一个条件分流，否则 deny+test-probe
+  // 会写出一份复核器按报告证据 schema 校验、必然判红的探针证据。
+  const isProbeReason = flags.reason === 'test-probe';
+  if (isProbeReason && flags.kind === 'deny') {
+    io.error('[revoke] reason=test-probe 探针档只用于 kind=revoke 的探针包清理；kind=deny 拉黑请改用其他 reason'
+      + '（默认走 sukisu-report-evidence-v1 报告证据，需给包内定位），或显式 --no-harvest 先写无证据台账。');
+    return 2;
+  }
+  if (isProbeReason && !flags.id) {
     io.error('[revoke] --reason test-probe 必须同时给 --id：探针档要同时点名「哪一枚包」（--sha256）'
       + '与「它属于哪个探针模块」（--id），只给摘要的话台账里那条处置没有可以回访的模块。');
     return 2;
   }
-  if (flags.reason === 'test-probe' && !flags.sha256) {
+  if (isProbeReason && !flags.sha256) {
     io.error('[revoke] --reason test-probe 必须同时给 --sha256：探针档复核的是「这一枚具体包什么也不做」，'
       + '只按 id 抹整个模块过不了台账 PR 的复核。');
     return 2;
   }
-  if (flags.reason === 'test-probe' && !PROBE_ID_RE.test(String(flags.id).trim())) {
+  if (isProbeReason && !PROBE_ID_RE.test(String(flags.id).trim())) {
     io.error('[revoke] --reason test-probe 只用于流水线自检留下的探针包，模块 id 必须以 probe- / e2e- / '
       + 'canary- / selftest- 开头（收到 ' + JSON.stringify(flags.id) + '）。'
       + '给真模块下架请用 reason=malware|policy|copyright|impersonation|security|abandoned|other。');
@@ -219,10 +256,14 @@ export async function main(argv = process.argv.slice(2), io = console, deps = {}
     return 4;
   }
 
-  // ---- §8 证据固化：在写台账之前，把「当初审核过的那一包」落成 evidence/<sha256>.json。
-  // 顺序是有意的：台账里那条 `evidence[].file` 必须指向**同一条 PR 里真的写出来的文件**，
-  // 反过来说，固化没跑成功时这条记录就退回「没有附件的处置」（schema v2 的两个字段都是可选的），
-  // 而不是写一个指空文件的指针 —— 后者会被 verify-index-pr 的互指认判红，等于把处置卡在 PR 外面。
+  // ---- 证据固化：在写台账之前，把「这条处置凭什么成立」落成 evidence/<sha256>.json。
+  // 顺序是有意的：台账里那条 `evidence[].file` 必须指向**同一条 PR 里真的写出来的文件**。
+  // 两条 schema 路互不走串（verify-report-evidence.mjs 按 reason 分别复核）：
+  //   · test-probe → §8 审核证据 sukisu-evidence-v1（harvest-evidence.mjs），固化不到时退回
+  //     「不带 evidence 的处置」（schema v2 里该字段可选；CI 复核会红，事后用打印的命令补）；
+  //   · 其他 reason → 报告证据 sukisu-report-evidence-v1（report-evidence.mjs），从索引锚定的
+  //     已发布包 + 真实定位实算；缺定位/锚点/字节对不上时**拒写台账**（退出 5），不产无效证据。
+  //     显式 --no-harvest 是唯一的「先写无证据台账」逃生口，语义与历史版本一致。
   const harvestSelectors = {
     ...(normalized.id ? { id: normalized.id } : {}),
     ...(normalized.versionCode !== undefined ? { versionCode: normalized.versionCode } : {}),
@@ -231,8 +272,8 @@ export async function main(argv = process.argv.slice(2), io = console, deps = {}
   };
   let harvested = null;
   if (flags['no-harvest']) {
-    io.log('[revoke] --no-harvest：跳过 §8 固化，这条处置不带 subject / evidence');
-  } else {
+    io.log('[revoke] --no-harvest：跳过证据固化，这条处置不带 subject / evidence');
+  } else if (normalized.kind === 'revoke' && normalized.reason === 'test-probe') {
     try {
       const run = deps.harvest || harvest;
       harvested = await run({ cwd: ROOT, selectors: harvestSelectors, deps: deps.harvestDeps || {} });
@@ -241,10 +282,47 @@ export async function main(argv = process.argv.slice(2), io = console, deps = {}
       harvested = null;
     }
     if (harvested && !harvested.ok) {
-      io.error(`[revoke] 没固化到证据：${harvested.whyEmpty}`);
+      io.error(`[revoke] 没固化到探针证据：${harvested.whyEmpty}`);
       io.error(`  这条处置照写（evidence 是可选字段），但事后要补回来：\n`
         + `    node scripts/harvest-evidence.mjs ${Object.entries(harvestSelectors).map(([k, v]) => `--${k === 'coolapkUid' ? 'uid' : k === 'versionCode' ? 'version-code' : k} ${v}`).join(' ')} --write`);
       harvested = null;
+    }
+  } else {
+    let locations;
+    try {
+      locations = loadLocationInputs(flags, { root: ROOT, readFile: deps.readFile || fs.readFileSync });
+    } catch (e) {
+      io.error(`[revoke] 定位输入读不出来：${String((e && e.message) || e)}`);
+      return 2;
+    }
+    try {
+      harvested = await collectReportEvidence({
+        cwd: ROOT,
+        selectors: harvestSelectors,
+        indexFile,
+        note: normalized.note || '',
+        reason: normalized.reason,
+        locations,
+        deps: {
+          harvest: deps.harvest,
+          harvestDeps: deps.harvestDeps,
+          download: deps.download,
+          readFile: deps.readFile,
+          entryLimit: deps.entryLimit,
+        },
+      });
+    } catch (e) {
+      harvested = { ok: false, why: String((e && e.message) || e) };
+    }
+    if (!harvested.ok) {
+      io.error(`[revoke] 没法生成能过 approve 复核的 ${REPORT_EVIDENCE_SCHEMA} 报告证据，已拒写台账与证据：`);
+      io.error(`  ${harvested.why}`);
+      io.error('  请补齐从真实包字节计算的定位后重跑（不能手写占位坐标）：');
+      io.error('    --quote "<包内原样摘录，可重复>"  或  --quote-entry <zip 条目名，如 module.prop>');
+      io.error('    或 --quote-file <quotes.json>（[{"entry":"module.prop","quote":"..."}]）');
+      io.error('    或 --report <sukisu-report-todo-v1 / sukisu-report-evidence-v1 JSON>');
+      io.error('  确实要先写无证据台账（approve 会红，事后必须补）请显式加 --no-harvest。');
+      return 5;
     }
   }
   let finalEntry = normalized;
@@ -258,8 +336,9 @@ export async function main(argv = process.argv.slice(2), io = console, deps = {}
       io.error(`[revoke] 固化带出来的 subject / evidence 不合格，拒写：${e.message}`);
       return 5;
     }
-    for (const n of harvested.notes) io.log(`[revoke] 固化注意：${n}`);
-    io.log(`[revoke] 固化到 ${harvested.files.length} 份证据（扫了 ${harvested.scanned} 条 pending 提交）`);
+    for (const n of harvested.notes) io.log(`[revoke] 证据注意：${n}`);
+    const label = normalized.reason === 'test-probe' ? '探针审核证据' : '报告证据';
+    io.log(`[revoke] 固化到 ${harvested.files.length} 份${label}（扫了 ${harvested.scanned ?? 0} 条 pending 提交）`);
   }
 
   const next = {

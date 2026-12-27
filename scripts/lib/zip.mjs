@@ -23,11 +23,11 @@ const SIG_LOCAL = 0x04034b50;
 const ZIP64_MARKER = 0xffffffff;
 
 /**
- * 从 zip buffer 里取出一个条目的内容。
- *
- * @returns {Buffer|null} 找不到返回 null；包结构坏掉时抛 Error（调用方据此拒绝这个模块）。
+ * 解析 EOCD + 中央目录，返回全部条目的元数据（不解压内容）。
+ * readZipEntry（只读 module.prop）与报告证据的逐字定位扫描共用这一份解析，不写第二份容器解析。
+ * 报错文案与历史 readZipEntry 完全一致（test/zip.test.mjs 钉着）。
  */
-export function readZipEntry(buffer, wantedName) {
+export function listZipEntries(buffer) {
   if (!Buffer.isBuffer(buffer)) throw new Error('不是合法的 zip：输入不是 Buffer');
   // 最小合法 zip 是 22 字节的 EOCD；比这短的不可能是 zip，直接说清楚而不是返回 null。
   if (buffer.length < 22) throw new Error('不是合法的 zip：文件太小');
@@ -48,6 +48,7 @@ export function readZipEntry(buffer, wantedName) {
   }
   if (centralOffset + centralSize > buffer.length) throw new Error('zip 中央目录越界');
 
+  const entries = [];
   let ptr = centralOffset;
   for (let i = 0; i < entryCount; i += 1) {
     if (ptr + 46 > buffer.length || buffer.readUInt32LE(ptr) !== SIG_CENTRAL) {
@@ -63,36 +64,59 @@ export function readZipEntry(buffer, wantedName) {
     if (ptr + 46 + nameLen > buffer.length) throw new Error('zip 条目名越界');
     const name = buffer.toString('utf8', ptr + 46, ptr + 46 + nameLen);
     ptr += 46 + nameLen + extraLen + commentLen;
-
-    if (name !== wantedName) continue;
-
-    if (compressedSize === ZIP64_MARKER || uncompressedSize === ZIP64_MARKER) {
-      throw new Error('不支持 zip64 条目');
-    }
-    if (uncompressedSize > MAX_ENTRY_BYTES) {
-      throw new Error(`${wantedName} 解压后超过 ${MAX_ENTRY_BYTES} 字节`);
-    }
-    if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== SIG_LOCAL) {
-      throw new Error(`zip 本地文件头损坏：${wantedName}`);
-    }
-    const localNameLen = buffer.readUInt16LE(localOffset + 26);
-    const localExtraLen = buffer.readUInt16LE(localOffset + 28);
-    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + compressedSize;
-    if (dataEnd > buffer.length) throw new Error(`zip 条目数据越界：${wantedName}`);
-    const raw = buffer.subarray(dataStart, dataEnd);
-
-    if (method === 0) return Buffer.from(raw); // stored
-    if (method === 8) {
-      try {
-        return zlib.inflateRawSync(raw, { maxOutputLength: MAX_ENTRY_BYTES });
-      } catch (err) {
-        throw new Error(`${wantedName} 解压失败：${err && err.message ? err.message : err}`);
-      }
-    }
-    throw new Error(`${wantedName} 使用了不支持的压缩方式（method=${method}）`);
+    entries.push({ name, method, compressedSize, uncompressedSize, localOffset });
   }
-  return null;
+  return entries;
+}
+
+/**
+ * 解压中央目录里的一个条目（stored / deflate）。
+ *
+ * @param {Buffer} buffer 整个 zip 的字节
+ * @param {object} entry listZipEntries 返回的条目元数据
+ * @param {number} [maxEntryBytes] 解压上限，默认 MAX_ENTRY_BYTES（module.prop 场景）；
+ *   报告证据扫描传更宽的上限（与 verify-report-evidence 的 ENTRY_LIMIT 对齐）。
+ * @param {string} [label] 报错里显示的条目名（默认 entry.name）
+ */
+export function inflateZipEntry(buffer, entry, maxEntryBytes = MAX_ENTRY_BYTES, label = entry.name) {
+  const { method, compressedSize, uncompressedSize, localOffset } = entry;
+  if (compressedSize === ZIP64_MARKER || uncompressedSize === ZIP64_MARKER) {
+    throw new Error('不支持 zip64 条目');
+  }
+  if (uncompressedSize > maxEntryBytes) {
+    throw new Error(`${label} 解压后超过 ${maxEntryBytes} 字节`);
+  }
+  if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== SIG_LOCAL) {
+    throw new Error(`zip 本地文件头损坏：${label}`);
+  }
+  const localNameLen = buffer.readUInt16LE(localOffset + 26);
+  const localExtraLen = buffer.readUInt16LE(localOffset + 28);
+  const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+  const dataEnd = dataStart + compressedSize;
+  if (dataEnd > buffer.length) throw new Error(`zip 条目数据越界：${label}`);
+  const raw = buffer.subarray(dataStart, dataEnd);
+
+  if (method === 0) return Buffer.from(raw); // stored
+  if (method === 8) {
+    try {
+      return zlib.inflateRawSync(raw, { maxOutputLength: maxEntryBytes });
+    } catch (err) {
+      throw new Error(`${label} 解压失败：${err && err.message ? err.message : err}`);
+    }
+  }
+  throw new Error(`${label} 使用了不支持的压缩方式（method=${method}）`);
+}
+
+/**
+ * 从 zip buffer 里取出一个条目的内容。
+ *
+ * @returns {Buffer|null} 找不到返回 null；包结构坏掉时抛 Error（调用方据此拒绝这个模块）。
+ */
+export function readZipEntry(buffer, wantedName) {
+  const entries = listZipEntries(buffer);
+  const found = entries.find((entry) => entry.name === wantedName);
+  if (!found) return null;
+  return inflateZipEntry(buffer, found, MAX_ENTRY_BYTES, wantedName);
 }
 
 /**

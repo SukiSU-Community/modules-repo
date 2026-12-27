@@ -33,6 +33,15 @@ import { execFileSync } from 'node:child_process';
 import { parseDispositions, DEFAULT_DISPOSITIONS_FILE } from './dispositions.mjs';
 import { ledgerTouched, parseSeal } from './verify-index-pr.mjs';
 import { assertDownloadUrl, downloadToBuffer, sha256Hex } from './fetch-pending-zip.mjs';
+// 生产者（revoke.mjs 的非探针处置）与复核器共用同一份 schema 常量、索引锚点判据与单条 hit 复核，
+// 不许在两边各抄一份漂移。这里 re-export 保持旧导入路径（test/validate-scripts.test.mjs 等）不变。
+import {
+  REPORT_EVIDENCE_SCHEMA,
+  publishedVersion,
+  checkOneHit,
+} from './report-evidence.mjs';
+
+export { REPORT_EVIDENCE_SCHEMA, publishedVersion, checkOneHit };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(__dirname, '..');
@@ -56,7 +65,7 @@ async function loadScanApi() {
   return scanApiPromise;
 }
 
-export const REPORT_EVIDENCE_SCHEMA = 'sukisu-report-evidence-v1';
+// REPORT_EVIDENCE_SCHEMA / publishedVersion / checkOneHit 从 ./report-evidence.mjs 导入并 re-export。
 
 /** 探针档认的是 §8 固化下来的审核证据（`harvest-evidence.mjs` 写的那个 schema）。 */
 export const PROBE_EVIDENCE_SCHEMA = 'sukisu-evidence-v1';
@@ -132,57 +141,8 @@ export function indexAtRef(cwd, ref, file = DEFAULT_INDEX_FILE) {
   return { present: true, modules: Array.isArray(doc && doc.modules) ? doc.modules : [] };
 }
 
-/**
- * 这一枚下架指的是「base 的索引里用户真能下到的那一包」吗。
- *
- * 为什么必须有这一格：举报证据记录里的 `package.sha256` 与 `assetUrl` 都是**文本**，
- * 一条台账 PR 如果照记录里写的地址去取包，那么一个有写权限的人可以自己在 releases 上
- * 传一枚 `<自己算的 sha>.zip`、再写一条引用它的处置 —— 逐字节复核会全绿，因为它验的
- * 是他自己造的那一包。把对照物换成 base 那份索引里同 id 同 sha 的**已发布产物**之后，
- * 「验的字节」必须由 main 上那条索引记录决定，而那份索引正是 `pin` 步钉回 base 的、
- * PR 改不动的东西。取不到对照 ⇒ 这一枚章不成立（宁可不下架）。
- *
- * @returns {{ok:true, version:object}|{ok:false, why:string}}
- */
-export function publishedVersion(modules, d) {
-  if (!d.id) return { ok: false, why: '处置只有 sha256/uid 选择器，索引里定位不到「下架的是哪一枚已发布产物」' };
-  if (!/^[0-9a-f]{64}$/.test(String(d.sha256 || ''))) {
-    return { ok: false, why: `处置没有带 64 位十六进制的 sha256（收到 ${JSON.stringify(d.sha256)}），无从与索引对照` };
-  }
-  const versions = modules.filter((m) => m && m.id === d.id)
-    .flatMap((m) => (Array.isArray(m.versions) ? m.versions : []));
-  if (!versions.length) return { ok: false, why: `base 的索引里没有 id=${d.id} 的任何产物` };
-  const hit = versions.find((v) => String(v.sha256 || '').trim().toLowerCase() === d.sha256
-    && (d.versionCode === undefined || Number(v.versionCode) === Number(d.versionCode)));
-  if (!hit) {
-    return {
-      ok: false,
-      why: `base 的索引里 id=${d.id} 没有 ${d.sha256.slice(0, 12)} 这一枚产物`
-        + `（索引里是 ${versions.map((v) => String(v.sha256 || '').slice(0, 12)).join(', ') || '空'}）`,
-    };
-  }
-  if (!isNonEmptyUrl(hit.zipUrl)) return { ok: false, why: `索引里那一枚产物没有可取的 zipUrl，逐字复核没有取包地址` };
-  return { ok: true, version: hit };
-}
-
-function isNonEmptyUrl(s) {
-  return typeof s === 'string' && /^https:\/\//i.test(s.trim());
-}
-
-/** 一条引用在字节上的复核：坐标合法 + 那段实算摘要对得上。 */
-export function checkOneHit(hit, bytes) {
-  const where = `${hit.entry}@${hit.entryOffset}`;
-  if (!Number.isInteger(hit.entryOffset) || hit.entryOffset < 0) return `${where}：偏移不是非负整数`;
-  if (!Number.isInteger(hit.quoteBytes) || hit.quoteBytes <= 0) return `${where}：长度不是正整数`;
-  if (!/^[0-9a-f]{64}$/.test(String(hit.quoteSha256 || ''))) return `${where}：那段内容的 sha256 不是 64 位十六进制`;
-  const to = hit.entryOffset + hit.quoteBytes;
-  if (to > bytes.length) return `${where}：条目只有 ${bytes.length} 字节，切不出 [${hit.entryOffset}, ${to})`;
-  const got = sha256Hex(bytes.subarray(hit.entryOffset, to));
-  if (got !== String(hit.quoteSha256).toLowerCase()) {
-    return `${where}：那 ${hit.quoteBytes} 个字节实算是 ${got.slice(0, 12)}，与记录里的 ${String(hit.quoteSha256).slice(0, 12)} 不是同一段`;
-  }
-  return null;
-}
+// publishedVersion / checkOneHit / isNonEmptyUrl 已移到 ./report-evidence.mjs（生产者与复核器共用），
+// 并在本文件顶部 re-export；下面的 verifyReportEvidenceDoc / reviewLedgerPr 直接用导入的同名绑定。
 
 /**
  * 纯判据：一份举报证据记录 + 两个取字节的接口 ⇒ 这一枚章成不成立。
