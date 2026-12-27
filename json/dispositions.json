@@ -1,6 +1,6 @@
 {
   "schema": "sukisu-dispositions-v2",
-  "lastUpdate": 1794502251073,
+  "lastUpdate": 1798336569674,
   "dispositions": [
     {
       "kind": "revoke",
@@ -97,6 +97,40 @@
           "file": "evidence/2a146334ffeb96a62286d8095f98b7aafa00208f62f5e8d11f2a4832fb813029.json",
           "pr": 106,
           "at": "2026-11-12T16:43:09.726Z"
+        }
+      ]
+    },
+    {
+      "kind": "revoke",
+      "reason": "other",
+      "by": "ci:audit@7312679d9ec077523e56cb60a858f963e9a48c27",
+      "at": "2026-12-27T01:56:09.108Z",
+      "note": "E2E 仓库导入测试模块，验证完成后由维护者要求下架",
+      "id": "tsuki-e2e-import-test",
+      "sha256": "c614fbee8b417f93833fe2d84b0a3d652b0af2afefbea1daa687aa939f461df1",
+      "versionCode": 100,
+      "evidence": [
+        {
+          "file": "evidence/254f1bed658440e88d01d0716b204afde2365e4bee9487d358f58e3d9ab502f3.json",
+          "pr": 163,
+          "at": "2026-12-27T01:56:09.108Z"
+        }
+      ]
+    },
+    {
+      "kind": "revoke",
+      "reason": "other",
+      "by": "ci:audit@7312679d9ec077523e56cb60a858f963e9a48c27",
+      "at": "2026-12-27T01:56:09.674Z",
+      "note": "维护者要求下架",
+      "id": "device_faker",
+      "sha256": "0d7b717ba25d541b3ae064b93ffd618b330af32f1f55c9abebfaf8a560f9be12",
+      "versionCode": 20260926,
+      "evidence": [
+        {
+          "file": "evidence/042870c0325b377fa35c2cb4bb36b6cd9c1de86d21a40aeb4b2cdd396de60c38.json",
+          "pr": 67,
+          "at": "2026-12-27T01:56:09.674Z"
         }
       ]
     }

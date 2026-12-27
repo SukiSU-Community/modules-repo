@@ -1,0 +1,38 @@
+{
+  "schema": "sukisu-report-evidence-v1",
+  "reportId": "maintainer-takedown-20261227-device_faker",
+  "package": {
+    "id": "device_faker",
+    "versionCode": 20260926,
+    "sha256": "0d7b717ba25d541b3ae064b93ffd618b330af32f1f55c9abebfaf8a560f9be12",
+    "assetName": "0d7b717ba25d541b3ae064b93ffd618b330af32f1f55c9abebfaf8a560f9be12.zip",
+    "releaseTag": "assets-v1",
+    "assetUrl": "https://github.com/SukiSU-Community/modules-repo/releases/download/assets-v1/0d7b717ba25d541b3ae064b93ffd618b330af32f1f55c9abebfaf8a560f9be12.zip",
+    "size": 969705
+  },
+  "reporter": {
+    "coolapkUid": "2781460",
+    "uploader": "彧祜"
+  },
+  "reason": "维护者要求下架",
+  "verdict": {
+    "established": true,
+    "code": "located",
+    "thresholds": {
+      "identified": true,
+      "locatedAll": true
+    },
+    "hits": [
+      {
+        "claimedFile": "module.prop",
+        "entry": "module.prop",
+        "entryOffset": 0,
+        "quoteBytes": 252,
+        "quoteSha256": "2748a1b3327ac45ef6156289760713ef1fb6fda32bb3dbaf1b78e61442948867",
+        "excerpt": "id=device_faker\r\nname=Device Faker\r\nversion=v1.6.0\r\nversionCode=20260926\r\nauthor=酷安@瓦力喀/GitHub@Seyud\r\ndescription=使用Zygisk实现自定义配置对应用伪装机型\r\nupdateJson=https://gitee.com/Seyud/device_faker/raw/master/Update.json\r\n"
+      }
+    ],
+    "misses": [],
+    "unreadableEntries": []
+  }
+}
