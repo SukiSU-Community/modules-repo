@@ -1,5 +1,5 @@
 {
-  "checkedAt": 1798543803826,
+  "checkedAt": 1798716436491,
   "modules": {
     "hma_oss_zygisk": {
       "repoUrl": "https://github.com/frknkrc44/HMA-OSS",
@@ -11,7 +11,7 @@
     "zygisk_lsposed": {
       "repoUrl": "https://github.com/LSPosed/LSPosed",
       "repoVerified": true,
-      "repoCheckedAt": 1798543803826,
+      "repoCheckedAt": 1798716436491,
       "updateJson": "https://lsposed.zip/update.json"
     }
   }
